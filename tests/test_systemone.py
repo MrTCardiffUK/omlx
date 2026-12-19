@@ -18,7 +18,7 @@ import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
 from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, openjev  # noqa: E402
+from omlx.models import clef, d1, d3, decision, hindsight, openjev  # noqa: E402
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
@@ -1130,3 +1130,73 @@ def test_base_layout_weights_sanitize_once():
     twice = model.sanitize(dict(once))
     assert set(twice) == set(once)
     assert twice["language_model.model.norm.weight"].tolist() == [1.0] * 64
+
+
+def test_hindsight_packed_question_slots_and_native_answers(tmp_path):
+    (tmp_path / "decision.json").write_text(
+        json.dumps(
+            {
+                "prompt_version": 2,
+                "typed": {
+                    "codes": "pairs",
+                    "question_labels": "positions",
+                    "truncate": False,
+                    "plain_text": True,
+                    "max_request_tokens": 4096,
+                },
+            }
+        )
+    )
+    model = hindsight.HindsightModel(str(tmp_path))
+    model.backbone.tokenize = _chars
+    model._codes = ["A", "B"]
+    model._groups = {
+        "no": [10],
+        "yes": [11],
+        "0": [12],
+        "1": [13],
+        "A": [14],
+        "B": [15],
+    }
+    request = {
+        "state": {"message": "é"},
+        "questions": {
+            "urgent": {"type": "noul", "instructions": "Urgent?"},
+            "team": {"type": "choice", "criteria": {"tech": None, "sales": "Sales"}},
+            "score": {"type": "score", "criteria": ["low", "high"]},
+        },
+    }
+    plan = model.encode(request)
+    prompt = _text(plan.ids)
+    assert prompt == (
+        '<|im_start|>user\nState:\n{"message": "é"}\n\nQuestions:\n'
+        "[Q1] (noul) Urgent?\n  no\n  yes\n\n"
+        "[Q2] (choice) \n  A: tech\n  B: sales: Sales\n\n"
+        "[Q3] (score) \n  0: low\n  1: high\n\n"
+        "<|im_end|>\n<|im_start|>assistant\nQ1:\nQ2:\nQ3:\n"
+    )
+    assert [prompt[q.slot - 2 : q.slot + 1] for q in plan.questions] == [
+        "Q1:",
+        "Q2:",
+        "Q3:",
+    ]
+    assert hindsight.answer(plan.questions[0], [0, math.log(3)]) == {
+        "type": "noul",
+        "noul": pytest.approx(0.75),
+    }
+    assert hindsight.answer(plan.questions[1], [math.log(3), 0]) == {
+        "type": "choice",
+        "choice": "tech",
+        "confidence": pytest.approx(0.5),
+        "probabilities": {"tech": pytest.approx(0.75), "sales": pytest.approx(0.25)},
+    }
+    assert hindsight.answer(plan.questions[2], [0, math.log(3)]) == {
+        "type": "score",
+        "score": pytest.approx(0.75),
+        "confidence": pytest.approx(0.5),
+        "legend": {"0": "low", "1": "high"},
+        "probabilities": {"0": pytest.approx(0.25), "1": pytest.approx(0.75)},
+    }
+    model.limit = len(plan.ids) - 1
+    with pytest.raises(DecisionContextLengthError):
+        model.encode(request, truncate=True)

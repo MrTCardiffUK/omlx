@@ -279,6 +279,7 @@ class MockDecisionEngineImpl(DecisionEngine):
     def __init__(self, model_name: str = "test-clef-model"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind = "clef"
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 
@@ -2217,6 +2218,22 @@ class TestSystemOneEndpoint:
         assert str(error) in response.text
         assert mock_engine_pool.release_calls == ["test-clef-model"]
 
+    def test_hindsight_native_identity_and_overflow(
+        self, client, mock_engine_pool, mock_decision_engine
+    ):
+        mock_decision_engine._kind = "hindsight"
+        response = client.post("/v1/systemone", json=self._BODY)
+        assert response.status_code == 200
+        assert response.headers["x-hindsight-decision-model"] == "test-clef-model"
+
+        mock_decision_engine.encode_error = DecisionContextLengthError("too long")
+        response = client.post("/v1/systemone", json=self._BODY)
+        assert response.status_code == 400
+        assert response.json() == {
+            "detail": {"error_type": "max_tokens_exceeded", "msg": "too long"}
+        }
+        assert mock_engine_pool.release_calls == ["test-clef-model", "test-clef-model"]
+
     def test_systemone_with_chat_model(self, client, mock_llm_engine, mock_engine_pool):
         TestDecisionsEndpoint._letter_chat(mock_llm_engine)
         response = client.post(
@@ -2224,6 +2241,7 @@ class TestSystemOneEndpoint:
         )
 
         assert response.status_code == 200
+        assert "x-hindsight-decision-model" not in response.headers
         answers = response.json()["answers"]
         assert answers["urgent"] == {"type": "noul", "noul": 0.7311}
         assert answers["team"]["probabilities"] == {"billing": 0.7311, "tech": 0.2689}
