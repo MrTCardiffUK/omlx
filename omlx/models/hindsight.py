@@ -413,6 +413,10 @@ class HindsightPlan:
     request: dict
     rendered: RenderedRequest
 
+    @property
+    def questions(self) -> list[RenderedQuestion]:
+        return self.rendered.questions
+
 
 class HindsightModel:
     """hs-decide-1-flash and its MLX conversions."""

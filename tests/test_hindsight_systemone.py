@@ -343,6 +343,7 @@ def test_readout_picks_the_code_with_the_largest_logit():
     plan = hindsight.HindsightPlan(
         request={"questions": {"q": CHOICE}}, rendered=rendered
     )
+    assert [question.id for question in plan.questions] == ["q"]
     result = _drain(model.run(plan, lambda: 1024))
     answer = result["answers"]["q"]
     assert answer["choice"] == "D01"
