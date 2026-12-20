@@ -444,6 +444,20 @@ FastAPI Server (OpenAI / Anthropic API)
 
 </details>
 
+### Hugging Face model downloads in managed deployments
+
+For installations started by a service manager (for example a macOS LaunchAgent), leave
+`HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` unset when using the administration
+dashboard to discover or download Hugging Face models. Offline mode can be useful
+for deliberately air-gapped deployments, but also prevents the dashboard from
+querying the Hugging Face model catalog.
+
+If the dashboard reports that offline mode is enabled, remove the variables from
+the service environment and restart the managed oMLX process. No rebuild or change
+to the native MLX decision-model integration is required. For a running server,
+verify an authenticated `GET /admin/api/hf/search?q=Gemma%204&sort=downloads&limit=3`
+returns HTTP 200 before attempting a large download.
+
 ## Development
 
 ### Build commands
