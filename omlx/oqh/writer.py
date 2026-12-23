@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import os
 
 import mlx.core as mx
 import numpy as np
@@ -246,9 +247,12 @@ class OqhWriter:
         else:
             raise ValueError("Gemma padded experts require a paired gate/up or a down projection")
         base = targets.expert_projection(key)[0]
-        # 128-expert Gemma groups must not queue multi-GiB Gram/factor jobs.
-        # The full source is streamed alongside live inference on the host.
-        step = max(1, (128 << 20) // (4 * k * (n + k)))
+        # Experimental tuning: same ceiling as the normal oQh writer, with
+        # an explicit per-process override for low-memory hosts.
+        budget = int(os.environ.get("OMLX_GEMMA_MOE_RANGE_MIB", "128")) << 20
+        if budget <= 0 or budget > _RANGE_FLOAT32_BYTES:
+            raise ValueError("OMLX_GEMMA_MOE_RANGE_MIB must be 1..8192")
+        step = max(1, budget // (4 * k * (n + k)))
         for a in range(0, n_exp, step):
             b = min(n_exp, a + step)
             gram = pad_gram(collector.switch_gram(owner, a, b), k)
