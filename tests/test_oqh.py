@@ -2748,3 +2748,35 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+@pytest.mark.parametrize("code", ["t4", "t6"])
+@pytest.mark.parametrize("hidden,inter", [(512, 256), (3072, 768)])
+def test_gemma4_moe_geglu_trellis_compatible_shapes(code, hidden, inter):
+    # Isolated activation qualification; real Gemma dimensions require padding.
+    from mlx_vlm.models.gemma4.language import GeGLU
+    from omlx.oqh.trellis import _activation
+
+    holder = nn.Module()
+    holder.activation = GeGLU()
+    assert _activation(holder) == ("gelu_tanh",)
+    rng = np.random.default_rng(29)
+    gu, dgu = _trellis_experts(rng, code, 2 * inter, hidden, _sign_bits(rng, hidden))
+    dn, ddn = _trellis_experts(rng, code, hidden, inter)
+    gu_ref, dn_ref = (mx.array(d.astype(np.float32)) for d in (dgu, ddn))
+    block = moe_kernels.MoEBlock(
+        code, code, hidden, inter, 2, _stacked(gu), _stacked(dn), None, ("gelu_tanh",)
+    )
+    for rows in (1, 3, 80):
+        x = mx.random.normal((rows, hidden)).astype(mx.bfloat16)
+        idx = mx.broadcast_to(mx.array([[0, 1]], dtype=mx.uint32), (rows, 2))
+        scores = mx.full((rows, 2), 0.5, dtype=mx.bfloat16)
+        full = x.astype(mx.float32)[:, None, None, :] @ gu_ref[None].transpose(
+            0, 1, 3, 2
+        )
+        g, u = mx.split(full, 2, axis=-1)
+        out = (nn.gelu_approx(g) * u) @ dn_ref[None].transpose(0, 1, 3, 2)
+        want = out.squeeze(-2)[:, :2].mean(axis=1)
+        assert _rel(block(x, idx, scores), want) < 0.03, rows
+        fp16 = block(x.astype(mx.float16), idx, scores.astype(mx.float16))
+        assert fp16.dtype == mx.float16
+        assert _rel(fp16, want) < 0.03, rows

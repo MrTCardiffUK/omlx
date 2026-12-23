@@ -765,7 +765,12 @@ def _activation(activation: tuple) -> str:
         (scale,) = literals
         c = f"metal::max({scale} * metal::precise::tanh(g / {scale}), 0.0f)"
         return f"inline float act(float g) {{ const float c = {c}; return c * c; }}\n"
-    if kind == "silu" and not literals:
+    if kind == "gelu_tanh" and not literals:
+        body = (
+            "return 0.5f * g * (1.0f + metal::precise::tanh("
+            "0.7978845608f * (g + 0.044715f * g * g * g))) * u;"
+        )
+    elif kind == "silu" and not literals:
         body = "return g / (1.0f + metal::precise::exp(-g)) * u;"
     elif kind == "silu":
         (lim,) = literals

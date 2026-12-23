@@ -460,6 +460,10 @@ def _activation(experts: nn.Module) -> tuple:
         return ("situ", experts._gcap.item(), experts._ucap.item())
     if module is None and hasattr(experts, "clamp_scale"):
         return ("relu2", float(experts.clamp_scale))
+    if type(module).__name__ == "GeGLU" and type(module).__module__.startswith(
+        ("mlx_vlm.models.gemma4", "mlx_lm.models.gemma4")
+    ):
+        return ("gelu_tanh",)
     if module is None or type(module).__name__ == "SwiGLU":
         return ("silu",)
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
