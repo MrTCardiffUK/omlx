@@ -37,6 +37,15 @@ _QWEN_ROLES = {
     "mlp.switch_mlp.up_proj": "post",
     "mlp.switch_mlp.down_proj": "own",
 }
+_GEMMA4_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.o_proj": "own",
+    "mlp.gate_proj": "post",
+    "mlp.up_proj": "post",
+    "mlp.down_proj": "own",
+}
 _ROUTED_ROLES = {
     k: v for k, v in _QWEN_ROLES.items() if k.startswith("mlp.switch_mlp.")
 }
@@ -202,6 +211,7 @@ _SCHEMES = {
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
     "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),
+    "gemma4": Scheme(_GEMMA4_ROLES, tensor_parallel=False, group_scales=True),
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
     "inkling2_loop": INKLING2,
@@ -220,6 +230,19 @@ def scheme_for(config: dict) -> Scheme | None:
     text = config.get("text_config") or {}
     for model_type in (config.get("model_type"), text.get("model_type")):
         name = str(model_type or "").replace("-", "_").removesuffix("_text")
+        if name == "gemma4":
+            args = text or config
+            if not (
+                0
+                < args.get("num_kv_shared_layers", 0)
+                < args.get("num_hidden_layers", 0)
+                and args.get("hidden_size_per_layer_input", 0) > 0
+                and not args.get("enable_moe_block", False)
+                and not args.get("attention_k_eq_v", False)
+                and not args.get("use_double_wide_mlp", True)
+                and args.get("per_layer_config") is None
+            ):
+                return None
         if name in _SCHEMES:
             return _SCHEMES[name]
     return None

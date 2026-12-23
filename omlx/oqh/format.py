@@ -60,6 +60,8 @@ TRELLIS_HUB_TAG = "oqh-trellis"
 TRELLIS_TYPES = frozenset(
     {
         "flint",
+        "gemma4",
+        "gemma4_text",
         "qwen3_5",
         "qwen3_5_moe",
         "qwen3_5_text",

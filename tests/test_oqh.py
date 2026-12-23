@@ -476,6 +476,79 @@ def test_targets_and_row_parallel_blocks():
     )
 
 
+@pytest.fixture
+def gemma4_oqh_config():
+    return {
+        "model_type": "gemma4",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 42,
+            "num_kv_shared_layers": 18,
+            "hidden_size_per_layer_input": 256,
+            "use_double_wide_mlp": False,
+            "enable_moe_block": False,
+            "attention_k_eq_v": False,
+        },
+    }
+
+
+def test_gemma4_oqh_targets_and_load_eligibility(gemma4_oqh_config):
+    config = gemma4_oqh_config
+    for model_config in (config, config["text_config"]):
+        assert targets.supports(model_config)
+        require_native({**model_config, fmt.CONFIG_KEY: {"version": 2}})
+
+    scheme = targets.scheme_for(config)
+    prefix = "language_model.model.layers.0."
+    shapes = {
+        "self_attn.q_proj": (2048, 2560),
+        "self_attn.k_proj": (512, 2560),
+        "self_attn.v_proj": (512, 2560),
+        "self_attn.o_proj": (2560, 2048),
+        "mlp.gate_proj": (10240, 2560),
+        "mlp.up_proj": (10240, 2560),
+        "mlp.down_proj": (2560, 10240),
+    }
+    assert all(scheme.is_target(prefix + p, shape) for p, shape in shapes.items())
+    assert scheme.is_target(prefix + "self_attn.q_proj", (4096, 2560))
+    assert scheme.is_target(prefix + "self_attn.o_proj", (2560, 4096))
+    assert not scheme.is_target(prefix + "self_attn.q_proj", (127, 2560))
+    for path in (
+        prefix + "per_layer_input_gate",
+        prefix + "per_layer_projection",
+        prefix + "self_attn.q_norm",
+        prefix + "mlp.switch_mlp.gate_proj",
+        "language_model.model.embed_tokens",
+        "language_model.model.embed_tokens_per_layer",
+        "language_model.model.per_layer_model_projection",
+    ):
+        assert not scheme.is_target(path)
+    assert scheme.rotation(prefix + "self_attn.q_proj", 2560) == ("layers.0.in", 256)
+    assert scheme.rotation(prefix + "self_attn.k_proj", 2560) == ("layers.0.in", 256)
+    assert scheme.rotation(prefix + "mlp.gate_proj", 2560) == ("layers.0.post", 256)
+    assert scheme.rotation(prefix + "mlp.up_proj", 2560) == ("layers.0.post", 256)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"enable_moe_block": True},
+        {"attention_k_eq_v": True},
+        {"use_double_wide_mlp": True},
+        {"hidden_size_per_layer_input": 0},
+        {"num_kv_shared_layers": 0},
+        {"num_kv_shared_layers": 42},
+        {"per_layer_config": {}},
+    ],
+)
+def test_gemma4_oqh_refuses_unvalidated_layouts(gemma4_oqh_config, override):
+    config = gemma4_oqh_config
+    config["text_config"].update(override)
+    assert not targets.supports(config)
+    with pytest.raises(ValueError, match="gemma4"):
+        require_native({**config, fmt.CONFIG_KEY: {"version": 2}})
+
+
 def test_oqh_refuses_unsupported_models_and_levels(tmp_path):
     from omlx import oq
 
