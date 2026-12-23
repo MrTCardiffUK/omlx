@@ -38,7 +38,7 @@ ModelType = Literal[
 EngineType = Literal[
     "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
 ]
-DecisionKind = Literal["clef", "openjev", "d3", "d1"]
+DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
@@ -524,9 +524,35 @@ def _is_d3_decision_config(path: Path) -> bool:
         return False
 
 
+def hindsight_decision_limit(model_path: Path) -> int | None:
+    """Return the token limit for the supported Hindsight packed prompt format."""
+    try:
+        config = json.loads((model_path / "decision.json").read_text())
+        typed = config["typed"]
+        limit = typed["max_request_tokens"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if (
+        config.get("prompt_version") == 2
+        and typed.get("codes") == "pairs"
+        and typed.get("question_labels") == "positions"
+        and typed.get("truncate") is False
+        and typed.get("plain_text") is True
+        and typed.get("layout", "flat") == "flat"
+        and typed.get("attention", "causal") == "causal"
+        and typed.get("chat", True) is True
+        and typed.get("template", "ours") == "ours"
+        and type(limit) is int
+        and limit > 0
+    ):
+        return limit
+    return None
+
+
 def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind | None:
     """Return the decision-model family of a checkpoint, or None.
 
+    Hindsight is identified by its packed-prompt decision.json format.
     Clef is identified by its joint head files and Decision 3.0 by its
     readout and decision config. LiquidAI d1 declares ``D1Model`` on an
     LFM3-VL or LFM3-Omni config. OpenJev is a plain Qwen3.5 checkpoint, so it
@@ -553,6 +579,11 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
         or str((config.get("auto_map") or {}).get("AutoModel", "")).endswith("D1Model")
     ):
         return "d1"
+    if (
+        model_type in {"qwen3_5", "qwen3_5_text"}
+        and hindsight_decision_limit(model_path) is not None
+    ):
+        return "hindsight"
     if model_type != "qwen3_5":
         return None
     if (model_path / _OPENJEV_HELPER).is_file() or "openjev" in _model_name_hint(

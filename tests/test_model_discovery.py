@@ -653,6 +653,26 @@ class TestDetectModelType:
         assert detect_model_type(model_dir) == "decision"
         assert decision_kind(model_dir) == "d3"
 
+    def test_detect_hindsight_by_packed_prompt_config(self, tmp_path):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+        settings = {
+            "prompt_version": 2,
+            "typed": {
+                "codes": "pairs",
+                "question_labels": "positions",
+                "truncate": False,
+                "plain_text": True,
+                "max_request_tokens": 131072,
+            },
+        }
+        assert decision_kind(tmp_path) is None
+        (tmp_path / "decision.json").write_text(json.dumps(settings))
+        assert decision_kind(tmp_path) == "hindsight"
+        assert detect_model_type(tmp_path) == "decision"
+        settings["typed"]["plain_text"] = False
+        (tmp_path / "decision.json").write_text(json.dumps(settings))
+        assert decision_kind(tmp_path) is None
+
     def test_detect_d1_by_d1model_on_lfm3_config(self, tmp_path):
         """LiquidAI d1 shares lfm3_vl / lfm3_omni configs with the LFM3 chat models."""
         vision = {"hidden_size": 1024, "num_hidden_layers": 14}

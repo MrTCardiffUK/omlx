@@ -4547,19 +4547,42 @@ async def create_systemone(
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
     reads_text = any(question.type == "text" for question in request.questions.values())
+    headers = None
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if engine.kind == "hindsight":
+                headers = {
+                    "X-Hindsight-Decision-Model": _serving_model_id(
+                        lease, request.model
+                    )
+                }
             if reads_text and engine.kind != "d1":
-                raise HTTPException(400, detail="Text questions require a d1 model.")
+                raise HTTPException(
+                    400, detail="Text questions require a d1 model.", headers=headers
+                )
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
                 )
             except DecisionContextLengthError as e:
+                if engine.kind == "hindsight":
+                    await lease.release()
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "detail": {
+                                "error_type": "max_tokens_exceeded",
+                                "msg": str(e),
+                            }
+                        },
+                        headers=headers,
+                    )
                 raise HTTPException(status_code=413, detail=str(e)) from e
             except DecisionRequestError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
+                raise HTTPException(
+                    status_code=400, detail=str(e), headers=headers
+                ) from e
 
             async def _decide():
                 start_time = time.perf_counter()
@@ -4591,7 +4614,10 @@ async def create_systemone(
                     raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
+            http_request,
+            _systemone_body(request, _decide(), lease),
+            lease=lease,
+            headers=headers,
         )
     except BaseException:
         await lease.release()
