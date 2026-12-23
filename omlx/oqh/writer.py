@@ -84,11 +84,17 @@ class OqhWriter:
         self.done: set[str] = set()
         self.engine = quantize.Engine(search)
         self._min_tiles = _MIN_TILES if search is None else _HELPER_MIN_TILES
-        self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
+        self.total_tiles = sum(self._tiles(p) for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
         if resume:
             self._reuse_finished()
+
+    def _tiles(self, path: str) -> int:
+        shape = self.shapes[path]
+        if self.scheme.pad_experts:
+            shape = targets.padded_routed_shape(path, shape)
+        return math.prod(shape) // 256
 
     def _units(self) -> dict[str, list[str]]:
         units: dict[str, list[str]] = {}
@@ -146,7 +152,7 @@ class OqhWriter:
                     self.weight_map[f"{path}.{part}"] = shard.name
                 self.entries[path] = {"code": code}
                 self.done.update(members)
-        self.total_tiles -= sum(math.prod(self.shapes[k]) // 256 for k in self.done)
+        self.total_tiles -= sum(self._tiles(k) for k in self.done)
 
     def _emit(self, path, code, experts, shared_isign, total, first, tensors):
         parts = self._parts.setdefault(path, {})
@@ -240,13 +246,17 @@ class OqhWriter:
         else:
             raise ValueError("Gemma padded experts require a paired gate/up or a down projection")
         base = targets.expert_projection(key)[0]
-        step = max(1, _RANGE_FLOAT32_BYTES // (4 * k * (n + k)))
+        # 128-expert Gemma groups must not queue multi-GiB Gram/factor jobs.
+        # The full source is streamed alongside live inference on the host.
+        step = max(1, (128 << 20) // (4 * k * (n + k)))
         for a in range(0, n_exp, step):
             b = min(n_exp, a + step)
             gram = pad_gram(collector.switch_gram(owner, a, b), k)
             self._start(f"{base}.{proj}", weights(a, b), gram, key, {}, experts=True,
                         shared_isign=shared, span=(a, n_exp))
-            self._step_while(self._min_tiles)
+            self._step_while(1)
+            del gram
+            mx.clear_cache()
         self.done.update(n for n, _ in items)
 
     def _experts(self, collector, owner, items) -> None:

@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass
 
 from . import format as fmt
+from .gemma4_moe import padded_dims
 
 _LAYER = re.compile(r"^(?P<prefix>.*?)layers\.(?P<idx>\d+)\.(?P<rest>.+)$")
 
@@ -195,6 +196,8 @@ class Scheme:
         """A decoder linear the trellis kernels can serve."""
         if self.role(path) is None:
             return False
+        if self.pad_experts and shape is not None:
+            return len(shape) == 3 and trellis_fits(padded_routed_shape(path, shape))
         return shape is None or trellis_fits(shape)
 
 
@@ -208,6 +211,12 @@ DEEPSEEK_V41 = Scheme(_V41_ROLES, tensor_parallel=True, max_level=4)
 HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
 ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
 INKLING2 = Scheme(_INKLING2_ROLES, tensor_parallel=False, interleaved_gate_up=True)
+# First Gemma MoE implementation: routed expert stacks use Trellis; all other
+# weights keep the standard mixed affine plan, with no unsupported dense padding.
+GEMMA4_MOE = Scheme(
+    {"experts.switch_glu.gate_proj": "experts_in", "experts.switch_glu.up_proj": "experts_in", "experts.switch_glu.down_proj": "own"},
+    tensor_parallel=False, group_scales=True, pad_experts=True,
+)
 _SCHEMES = {
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
@@ -233,6 +242,18 @@ def scheme_for(config: dict) -> Scheme | None:
         name = str(model_type or "").replace("-", "_").removesuffix("_text")
         if name == "gemma4":
             args = text or config
+            if args.get("enable_moe_block", False) and (
+                args.get("num_kv_shared_layers", 0) == 0
+                and args.get("hidden_size_per_layer_input", 0) == 0
+                and args.get("attention_k_eq_v", False)
+                and not args.get("use_double_wide_mlp", True)
+                and args.get("hidden_activation") == "gelu_pytorch_tanh"
+                and args.get("hidden_size", 0) > 0
+                and args.get("moe_intermediate_size", 0) > 0
+                and 0 < args.get("top_k_experts", 0) <= args.get("num_experts", 0) < 1024
+                and args.get("per_layer_config") is None
+            ):
+                return GEMMA4_MOE
             if not (
                 0
                 < args.get("num_kv_shared_layers", 0)
@@ -402,6 +423,15 @@ def expert_projection(path: str) -> tuple[str, str] | None:
     return None if m is None else (m["pre"], _PROJ[m["proj"]])
 
 
+def padded_routed_shape(path: str, shape: tuple) -> tuple:
+    routed = expert_projection(path)
+    if routed is None or routed[1] not in ("gate", "up", "down"):
+        raise ValueError(f"Unsupported Gemma padded expert projection {path}")
+    n, k = shape[-2:]
+    ph, pi = padded_dims(n, k) if routed[1] == "down" else padded_dims(k, n)
+    return (*shape[:-2], ph, pi) if routed[1] == "down" else (*shape[:-2], pi, ph)
+
+
 def whole_units(paths, gated: bool = True) -> set[str]:
     """The paths left once expert units with a projection missing are dropped.
 
@@ -439,11 +469,13 @@ def trellis_bytes(shape, code: str, shared_isign: bool) -> int:
     return words + e * (4 * n + n // 8) + (k // 8 if shared_isign else e * k // 8)
 
 
-def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
+def trellis_outputs(members: dict, pad_experts: bool = False) -> list[tuple[str, tuple, bool]]:
     """(path, shape, shared input signs) of the trellis tensors one unit writes.
 
     Routed and shared experts store gate and up as one ``gate_up_proj``.
     """
+    if pad_experts:
+        members = {p: padded_routed_shape(p, s) for p, s in members.items()}
     paths = sorted(members)
     m = _ROUTED_UNIT.match(paths[0]) or _SHARED_UNIT.match(paths[0])
     if m is None:
@@ -494,6 +526,7 @@ def trellis_plan(
     sensitivity: dict,
     group_size: int | None = None,
     routed_scores: dict | None = None,
+    pad_experts: bool = False,
 ) -> dict:
     """oQh trellis codes for the planned widths, at the bytes those widths price to.
 
@@ -522,7 +555,7 @@ def trellis_plan(
 
     def cost(key: str, code: str) -> int:
         return sum(
-            trellis_bytes(s, code, sh) for _, s, sh in trellis_outputs(units[key])
+            trellis_bytes(s, code, sh) for _, s, sh in trellis_outputs(units[key], pad_experts)
         )
 
     def order(key: str, code: str) -> tuple:
@@ -603,6 +636,7 @@ def affine_blocks(
     sensitivity: dict,
     affine: dict,
     routed_scores: dict | None = None,
+    pad_experts: bool = False,
 ) -> list[str]:
     """Targets that leave a trellis plan for their ``affine`` spec, a block at a time.
 
@@ -637,7 +671,7 @@ def affine_blocks(
         trellis = sum(
             trellis_bytes(s, top, sh)
             for u in units.values()
-            for _, s, sh in trellis_outputs(u)
+            for _, s, sh in trellis_outputs(u, pad_experts)
         )
         cost = sum(_affine_bytes(shapes[p], affine[p]) for p in members) - trellis
         if cost > left:

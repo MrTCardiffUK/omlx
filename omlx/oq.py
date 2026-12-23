@@ -7874,7 +7874,7 @@ def quantize_oq_streaming(
     streamed = _resolve_stream_calibration(
         stream_calibration,
         model_exceeds_ram=_model_requires_proxy,
-        model_type=str(config.get("model_type", "")),
+        model_type=("gemma4_moe" if _is_gemma4_moe_stream(config) else str(config.get("model_type", ""))),
         block_fp8=_block_fp8_source(config),
         mxfp4_routed=_ling_mxfp4_routed_source(config),
     )
@@ -8258,6 +8258,7 @@ def quantize_oq_streaming(
             config.get("_oq_sensitivity_map") or {},
             oqh_targets.scheme_for(config).group_size(oq_level),
             config.get("_oq_routed_sensitivity_map"),
+            pad_experts=oqh_targets.scheme_for(config).pad_experts,
         )
         top = {"bits": 8, "group_size": _OQ_DEFAULT_GROUP_SIZE, "mode": "affine"}
         as_top = {
@@ -8282,6 +8283,7 @@ def quantize_oq_streaming(
             config["_oq_sensitivity_map"],
             affine,
             config.get("_oq_routed_sensitivity_map"),
+            pad_experts=oqh_targets.scheme_for(config).pad_experts,
         )
         for path in moved:
             del oqh_plan[path], oqh_codes["tensors"][path]
@@ -9121,6 +9123,7 @@ def _find_model_layers(model):
 
 
 _GEMMA4_LAYER_STATE_KIND = "gemma4_shared_kv"
+_GEMMA4_MOE_STREAM_KIND = "gemma4_moe_stream"
 _QWEN4_EXP_LAYER_STATE_KIND = "qwen4_exp"
 _GLM5_NEXT_LAYER_STATE_KIND = "glm5_next"
 _EMBEDDING_GEMMA2_LAYER_STATE_KIND = "embedding_gemma2"
@@ -9491,6 +9494,9 @@ def _forward_layer_result(block, inputs, mask, position_ids, layer_idx=None):
             inputs, None, window_size=block.self_attn.window_size
         )
         return block(inputs, mask=mask, cache=None), None
+    if isinstance(position_ids, dict) and position_ids.get("kind") == _GEMMA4_MOE_STREAM_KIND:
+        result = block(inputs, mask, None, per_layer_input=None, shared_kv=None, offset=None)
+        return result[0], (result[1], result[2])
     if (
         isinstance(position_ids, dict)
         and position_ids.get("kind") == _GEMMA4_LAYER_STATE_KIND
@@ -10809,7 +10815,7 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint", "gemma4_moe"}
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
@@ -10836,6 +10842,17 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         for_vlm=_is_vlm_load(config) if is_qwen3_5 or is_ling else True,
         model_settings=settings,
     )
+    if _stream_source_model_type(config) == "gemma4":
+        if not _is_gemma4_moe_stream(config):
+            raise ValueError("Streamed Gemma 4 currently supports only the non-shared-KV MoE layout")
+        # Text backbone has the same layer names in both sanitized loaders;
+        # match the resident loader's implementation for the source config.
+        if _is_vlm_load(config):
+            from mlx_vlm.models.gemma4.config import TextConfig
+            from mlx_vlm.models.gemma4.language import DecoderLayer
+            return TextConfig.from_dict(config["text_config"]), DecoderLayer
+        from mlx_lm.models.gemma4_text import ModelArgs, DecoderLayer
+        return ModelArgs.from_dict(config["text_config"]), DecoderLayer
     if is_qwen3_5:
         return _qwen3_5_stream_text_args(config)
     if is_ling:
@@ -11041,6 +11058,8 @@ def _streamed_embed_weight(source, config: dict):
 def _streamed_embed(embed_weight, calib_data, config: dict):
     """Embed calibration tokens the way the text model does."""
     embedded = embed_weight[calib_data]
+    if _is_gemma4_moe_stream(config):
+        embedded = embedded * float(config["text_config"]["hidden_size"]) ** 0.5
     if _stream_source_model_type(config) == "muse_spark":
         # Muse Spark normalizes the token embeddings with a scaleless RMSNorm.
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
@@ -11050,6 +11069,18 @@ def _streamed_embed(embed_weight, calib_data, config: dict):
 
 def _stream_source_model_type(config: dict) -> str:
     return str(config.get("model_type", "")).lower()
+
+
+def _is_gemma4_moe_stream(config: dict) -> bool:
+    if _stream_source_model_type(config) != "gemma4":
+        return False
+    scheme = oqh_targets.scheme_for(config)
+    return scheme is not None and scheme.pad_experts
+
+
+def _gemma4_moe_stream_mask(block, x, config):
+    window = int(config["text_config"]["sliding_window"]) if block.layer_type == "sliding_attention" else None
+    return create_attention_mask(x, None, window_size=window)
 
 
 def _is_qwen3_5_stream(config: dict) -> bool:
@@ -11565,6 +11596,10 @@ def _streamed_walk_plan(source, config: dict, calib_data):
         def slot_state(lo: int, hi: int):
             return _streamed_qwen4_exp_slot_state(calib_data, q4_position_ids, lo, hi)
 
+    elif _is_gemma4_moe_stream(config):
+        def slot_state(lo: int, hi: int):
+            return {"kind": _GEMMA4_MOE_STREAM_KIND}
+
     elif is_hy_v4:
         _, layer_masks, hy_state = _streamed_hy_v4_state(config, calib_data, embedded)
 
@@ -11593,6 +11628,8 @@ def _streamed_walk_plan(source, config: dict, calib_data):
             return position_ids
 
     def layer_mask(layer_idx: int, block):
+        if _is_gemma4_moe_stream(config):
+            return _gemma4_moe_stream_mask(block, embedded, config)
         if layer_masks is not None:
             return layer_masks[layer_idx]
         if _is_recurrent_layer(block):
@@ -12564,6 +12601,9 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
     elif is_glm5_next:
         embedded, mask = _streamed_glm5_next_state(config, embedded)
         position_ids = {"kind": _GLM5_NEXT_LAYER_STATE_KIND}
+    elif _is_gemma4_moe_stream(config):
+        mask = None
+        position_ids = {"kind": _GEMMA4_MOE_STREAM_KIND}
     elif model_type == "flint":
         mask = None
         position_ids = {"kind": _FLINT_LAYER_STATE_KIND}
@@ -12603,6 +12643,8 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             layer_mask = hy_masks[layer_idx]
         elif is_glm5_next:
             layer_mask = None if bool(getattr(block, "is_linear", False)) else mask
+        elif _is_gemma4_moe_stream(config):
+            layer_mask = _gemma4_moe_stream_mask(block, embedded, config)
         elif _is_recurrent_layer(block):
             # Gated delta nets read a mask as a padding mask.
             layer_mask = None

@@ -2869,3 +2869,101 @@ def test_gemma4_moe_stream_writer_pads_experts_and_grams(monkeypatch):
         assert mx.all(gram[..., :, logical:] == 0).item()
         assert kw["span"] == (0, 1)
     assert instance.done == set(instance.shapes)
+
+
+def _tiny_gemma4_moe_config():
+    return {
+        "model_type": "gemma4", "vocab_size": 256, "torch_dtype": "bfloat16",
+        "text_config": {
+            "model_type": "gemma4_text", "hidden_size": 256, "intermediate_size": 384,
+            "moe_intermediate_size": 192, "num_experts": 4, "top_k_experts": 2,
+            "num_hidden_layers": 2, "num_attention_heads": 2,
+            "num_key_value_heads": 1, "num_global_key_value_heads": 1,
+            "head_dim": 128, "global_head_dim": 128, "num_kv_shared_layers": 0,
+            "hidden_size_per_layer_input": 0, "vocab_size_per_layer_input": 256,
+            "sliding_window": 16, "layer_types": ["sliding_attention", "full_attention"],
+            "use_double_wide_mlp": False, "attention_k_eq_v": True,
+            "enable_moe_block": True, "hidden_activation": "gelu_pytorch_tanh",
+            "tie_word_embeddings": True, "max_position_embeddings": 512,
+        },
+    }
+
+
+def test_gemma4_moe_plan_accounts_for_padded_experts():
+    config = _tiny_gemma4_moe_config()
+    scheme = targets.scheme_for(config)
+    assert scheme.pad_experts and targets.supports(config)
+    base = "language_model.model.layers.0.experts.switch_glu."
+    shapes = {base + p: (128, 704, 2816) if p != "down_proj" else (128, 2816, 704) for p in ("gate_proj", "up_proj", "down_proj")}
+    assert all(scheme.is_target(p, s) for p, s in shapes.items())
+    assert not scheme.is_target("language_model.model.layers.0.mlp.gate_proj", (2112, 2816))
+    for level in (4, 6):
+        plan = targets.trellis_plan(dict.fromkeys(shapes, level), shapes, {"0": 1.0}, 64, pad_experts=True)
+        assert set(plan["tensors"]) == set(shapes)
+        code = plan["tensors"][base + "gate_proj"]["code"]
+        assert all(t["code"] == code for t in plan["tensors"].values())
+        expected = targets.trellis_bytes((128, 1536, 3072), code, True) + targets.trellis_bytes((128, 3072, 768), code, False)
+        assert plan["groups"]["routed"]["bytes"] == expected <= plan["groups"]["routed"]["budget"]
+
+
+@pytest.mark.parametrize("level", [4, 6])
+@pytest.mark.parametrize("streamed,raw_vlm", [(False, False), (True, False), (True, True)])
+def test_gemma4_moe_complete_mini_checkpoint(tmp_path, monkeypatch, level, streamed, raw_vlm):
+    from mlx_lm.models import gemma4
+    config = _tiny_gemma4_moe_config()
+    mx.random.seed(7)
+    source = gemma4.Model(gemma4.ModelArgs.from_dict(config))
+    source.set_dtype(mx.bfloat16)
+    src, out = tmp_path / "source", tmp_path / "output"
+    src.mkdir()
+    weights = dict(tree_flatten(source.parameters()))
+    if raw_vlm:
+        # Reproduce Google's packed projection keys and original multimodal
+        # config; text-only conversion intentionally omits vision weights.
+        config["architectures"] = ["Gemma4ForConditionalGeneration"]
+        config["vision_config"] = {
+            "model_type": "gemma4_vision", "hidden_size": 64,
+            "intermediate_size": 128, "num_hidden_layers": 1,
+            "num_attention_heads": 1, "num_key_value_heads": 1,
+            "head_dim": 64, "position_embedding_size": 128,
+        }
+        raw = {}
+        for key, val in weights.items():
+            assert key.startswith("language_model.model.")
+            key = key.replace("language_model.model.", "model.language_model.", 1)
+            if key.endswith(".experts.switch_glu.gate_proj.weight"):
+                prefix = key.removesuffix(".experts.switch_glu.gate_proj.weight")
+                up = weights[prefix.replace("model.language_model.", "language_model.model.", 1) + ".experts.switch_glu.up_proj.weight"]
+                raw[prefix + ".experts.gate_up_proj"] = mx.concatenate([val, up], axis=1)
+            elif key.endswith(".experts.switch_glu.up_proj.weight"):
+                continue
+            elif key.endswith(".experts.switch_glu.down_proj.weight"):
+                raw[key.replace(".experts.switch_glu.down_proj.weight", ".experts.down_proj")] = val
+            else:
+                raw[key] = val
+        weights = raw
+    mx.save_safetensors(str(src / "model.safetensors"), weights)
+    (src / "config.json").write_text(json.dumps(config))
+    tokens = mx.random.randint(0, 256, (8, 32))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    oq.quantize_oq_streaming(str(src), str(out), level, text_only=raw_vlm, hadamard=True, dtype="float16", stream_calibration=streamed, imatrix_num_samples=8, imatrix_seq_length=32, sensitivity_map_override={0: 1.0, 1: 1.0})
+    built = json.loads((out / "config.json").read_text())
+    assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    require_native(built)
+    install_load_hook()
+    model, _ = load_model(out, lazy=False, strict=True)
+    experts = [(name, mod) for name, mod in model.named_modules() if isinstance(mod, TrellisExperts)]
+    assert len(experts) == 2 and all(name.endswith("experts.switch_glu") for name, _ in experts)
+    assert all(mod._logical_hidden == 256 for _, mod in experts)
+    assert all(mod.gate_up_proj.tq_rscale.shape[1] == 512 for _, mod in experts)
+    ids = tokens[:1, :24]
+    logits = model(ids)
+    cache = make_prompt_cache(model)
+    model(ids[:, :-1], cache=cache)
+    decode = model(ids[:, -1:], cache=cache)
+    assert mx.all(mx.isfinite(logits)).item() and mx.all(mx.isfinite(decode)).item()
+    assert logits.shape == (1, 24, 256) and decode.shape == (1, 1, 256)
+    assert _rel(logits[:, -1:], decode) < 0.1
