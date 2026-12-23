@@ -876,7 +876,7 @@ def _trellis_dense(words, rscale, isign, osign):
     return w * _signs_of(osign, n)[:, None]
 
 
-def _decoded_twin(out, path):
+def _decoded_twin(out, path, dtype=mx.bfloat16):
     weights = {}
     for f in out.glob("*.safetensors"):
         weights.update(mx.load(str(f)))
@@ -894,7 +894,7 @@ def _decoded_twin(out, path):
                         for e in range(len(t[0]))
                     ]
                 )
-            w = mx.array(w.astype(np.float32)).astype(mx.bfloat16)
+            w = mx.array(w.astype(np.float32)).astype(dtype)
             if proj == "down_proj":
                 weights[f"{base}.down_proj.weight"] = w
             else:
@@ -903,7 +903,7 @@ def _decoded_twin(out, path):
                 weights[f"{base}.up_proj.weight"] = w[..., half:, :]
     for name in {k[: -len(".tq_words")] for k in weights if k.endswith(".tq_words")}:
         w = _trellis_dense(*[np.array(weights.pop(f"{name}.{n}")) for n in _TQ])
-        weights[f"{name}.weight"] = mx.array(w.astype(np.float32)).astype(mx.bfloat16)
+        weights[f"{name}.weight"] = mx.array(w.astype(np.float32)).astype(dtype)
     shutil.copytree(
         out, path, ignore=shutil.ignore_patterns("*.safetensors", "*.index.json")
     )
@@ -2967,3 +2967,104 @@ def test_gemma4_moe_complete_mini_checkpoint(tmp_path, monkeypatch, level, strea
     assert mx.all(mx.isfinite(logits)).item() and mx.all(mx.isfinite(decode)).item()
     assert logits.shape == (1, 24, 256) and decode.shape == (1, 1, 256)
     assert _rel(logits[:, -1:], decode) < 0.1
+
+
+@pytest.mark.parametrize("level,dtype", [(4, "bfloat16"), (4, "float16"), (6, "float16")])
+def test_gemma4_shared_kv_trellis_checkpoint(tmp_path, monkeypatch, level, dtype):
+    from mlx_lm.models import gemma4
+
+    config = {
+        "model_type": "gemma4",
+        "vocab_size": 256,
+        "torch_dtype": "bfloat16",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "global_head_dim": 256,
+            "num_kv_shared_layers": 2,
+            "hidden_size_per_layer_input": 128,
+            "vocab_size_per_layer_input": 256,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention", "full_attention"] * 2,
+            "use_double_wide_mlp": False,
+            "tie_word_embeddings": True,
+            "max_position_embeddings": 512,
+        },
+    }
+    mx.random.seed(7)
+    source = gemma4.Model(gemma4.ModelArgs.from_dict(config))
+    source.set_dtype(mx.bfloat16)
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.mkdir()
+    mx.save_safetensors(
+        str(src / "model.safetensors"), dict(tree_flatten(source.parameters()))
+    )
+    (src / "config.json").write_text(json.dumps(config))
+    tokens = mx.random.randint(0, 256, (4, 32))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    oq.quantize_oq_streaming(
+        str(src),
+        str(out),
+        level,
+        hadamard=True,
+        dtype=dtype,
+        stream_calibration=False,
+        imatrix_num_samples=4,
+        imatrix_seq_length=32,
+        sensitivity_map_override=dict.fromkeys(range(4), 1.0),
+    )
+    built = json.loads((out / "config.json").read_text())
+    assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    require_native(built)
+    install_load_hook()
+    model, _ = load_model(out, lazy=False, strict=True)
+    twin_path = _decoded_twin(out, tmp_path / "twin", dtype=getattr(mx, dtype))
+    twin, _ = load_model(twin_path, lazy=False, strict=True)
+    modules = dict(model.named_modules())
+    trellis_paths = [k for k, m in modules.items() if isinstance(m, TrellisLinear)]
+    assert trellis_paths
+    assert not any("per_layer" in k for k in trellis_paths)
+    for path, module in modules.items():
+        if path.endswith("embed_tokens_per_layer"):
+            assert isinstance(module, nn.QuantizedEmbedding)
+        elif path.endswith(("per_layer_model_projection", "per_layer_input_gate", "per_layer_projection")):
+            assert isinstance(module, nn.QuantizedLinear)
+    for i in (2, 3):
+        assert any(f"layers.{i}.self_attn.q_proj" in k for k in trellis_paths)
+        assert not any(
+            f"layers.{i}.self_attn.{p}_proj" in k
+            for p in ("k", "v")
+            for k in modules
+        )
+    # Include held-out inputs; calibration-token-only inference can miss
+    # divergent decode activations in the randomly initialized checkpoint.
+    ids_list = [tokens[:1, :24]]
+    for seed in (17, 27, 37):
+        mx.random.seed(seed)
+        ids_list.append(mx.random.randint(0, 256, (1, 24)))
+    errors = []
+    for ids in ids_list:
+        cache, ref_cache = make_prompt_cache(model), make_prompt_cache(twin)
+        assert len(cache) == len(ref_cache) == 2
+        prefill = model(ids[:, :20], cache=cache)
+        ref_prefill = twin(ids[:, :20], cache=ref_cache)
+        full = model(ids)
+        assert prefill.dtype == getattr(mx, dtype)
+        assert mx.all(mx.isfinite(prefill)).item()
+        errors.append(("prefill", _rel(prefill, ref_prefill)))
+        for i in range(20, 24):
+            got = model(ids[:, i : i + 1], cache=cache)
+            ref = twin(ids[:, i : i + 1], cache=ref_cache)
+            assert mx.all(mx.isfinite(got)).item()
+            errors.extend((
+                ("decode-reference", _rel(got, ref)),
+                ("decode-cached-vs-full", _rel(got, full[:, i : i + 1])),
+            ))
+    assert max(error for _, error in errors) < 0.05, errors
