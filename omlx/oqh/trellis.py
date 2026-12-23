@@ -33,6 +33,7 @@ from ..patches.qwen35_moe_router import (
     softmax_topk_rows,
 )
 from ..patches.qwen35_verify_qmm import is_row_exact_armed
+from .gemma4_moe import padded_dims
 from .modules import _EXACT, QMV_MAX_ROWS, _recall, remember
 from .runtime import _KEYS, _exact_forward, _rebase
 
@@ -500,6 +501,24 @@ class TrellisExperts(nn.Module):
         self.code = found.pop()
         object.__setattr__(self, "_activation", _activation(experts))
         object.__setattr__(self, "_blocks", {})
+        # Gemma MoE retains its original residual width; the serialized expert
+        # projections may be zero-padded for the Trellis tile geometry.
+        object.__setattr__(self, "_logical_hidden", None)
+        if self._activation == ("gelu_tanh",):
+            gate, down = experts.gate_proj, experts.down_proj
+            hidden, inter = gate.input_dims, gate.output_dims
+            padded_h = self.gate_up_proj.tq_isign.size * 32
+            padded_i = self.down_proj.tq_isign.shape[-2] * self.down_proj.tq_isign.shape[-1] * 32
+            expected_h, expected_i = padded_dims(hidden, inter)
+            if (
+                (padded_h, padded_i) != (expected_h, expected_i)
+                or self.gate_up_proj.tq_rscale.shape != (gate.num_experts, 2 * padded_i)
+                or self.down_proj.tq_rscale.shape != (gate.num_experts, padded_h)
+                or down.input_dims != inter
+                or down.output_dims != hidden
+            ):
+                raise ValueError(f"Gemma oQh experts {path}: invalid padded dimensions")
+            object.__setattr__(self, "_logical_hidden", hidden)
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
         """The expert launcher for ``top_k`` routes per row, built once."""
@@ -513,9 +532,17 @@ class TrellisExperts(nn.Module):
 
     def __call__(self, x, indices, scores=None, weighted_sum=False):
         block = self.kernels(indices.shape[-1])
+        logical = self._logical_hidden
+        if logical is not None:
+            if x.shape[-1] != logical:
+                raise ValueError(f"Gemma oQh experts expected {logical} input channels, got {x.shape[-1]}")
+            if block.hidden != logical:
+                x = mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, block.hidden - logical)])
         if scores is not None and weighted_sum:
-            return block(x, indices, scores)
-        return block.slots(x, indices)
+            result = block(x, indices, scores)
+        else:
+            result = block.slots(x, indices)
+        return result if logical is None else result[..., :logical]
 
     def unreduced(self, x, indices, weights, sorted_rows=False):
         """Each selected expert's output and its weight, as the Inkling 2 MoE

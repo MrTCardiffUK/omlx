@@ -2780,3 +2780,92 @@ def test_gemma4_moe_geglu_trellis_compatible_shapes(code, hidden, inter):
         fp16 = block(x.astype(mx.float16), idx, scores.astype(mx.float16))
         assert fp16.dtype == mx.float16
         assert _rel(fp16, want) < 0.03, rows
+
+
+@pytest.mark.parametrize("code", ["t4", "t6"])
+def test_gemma4_moe_padded_expert_boundary(code):
+    from mlx_vlm.models.gemma4.language import GeGLU
+    from mlx_vlm.models.switch_layers import SwitchGLU
+
+    rng = np.random.default_rng(41)
+    hidden, inter, padded_h, padded_i = 2816, 704, 3072, 768
+    gu, _ = _trellis_experts(rng, code, 2 * padded_i, padded_h, _sign_bits(rng, padded_h))
+    dn, _ = _trellis_experts(rng, code, padded_h, padded_i)
+    weights = {f"e.{part}.{name}": mx.array(v) for part, tensors in (("gate_up_proj", gu), ("down_proj", dn)) for name, v in tensors.items()}
+    original = SwitchGLU(hidden, inter, 8, GeGLU())
+    experts = TrellisExperts(original, "e", weights)
+    block = experts.kernels(8)
+    for dtype in (mx.bfloat16, mx.float16):
+        for rows in (1, 24):
+            x = mx.random.normal((1, rows, hidden)).astype(dtype)
+            indices = mx.broadcast_to(mx.arange(8, dtype=mx.uint32), (1, rows, 8))
+            scores = mx.full(indices.shape, 0.125, dtype=dtype)
+            padded = mx.pad(x, [(0, 0), (0, 0), (0, padded_h - hidden)])
+            for weighted in (False, True):
+                got = experts(x, indices, scores, weighted_sum=weighted)
+                ref = (block(padded, indices, scores) if weighted else block.slots(padded, indices))[..., :hidden]
+                assert got.shape == ref.shape and got.dtype == dtype
+                assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_gemma4_moe_weight_and_gram_padding(dtype):
+    from omlx.oqh.gemma4_moe import pad_expert_weights, pad_gram, padded_dims
+
+    hidden, inter = 2816, 704
+    ph, pi = padded_dims(hidden, inter)
+    assert (ph, pi) == (3072, 768)
+    gate = (mx.random.normal((1, inter, hidden)) * 0.01).astype(dtype)
+    up = (mx.random.normal(gate.shape) * 0.01).astype(dtype)
+    down = (mx.random.normal((1, hidden, inter)) * 0.01).astype(dtype)
+    gu, dn = pad_expert_weights(gate, up, down)
+    assert gu.shape == (1, 2 * pi, ph) and dn.shape == (1, ph, pi)
+    assert gu.dtype == dn.dtype == dtype
+    x = mx.random.normal((1, 3, hidden)).astype(dtype).astype(mx.float32)
+    xp = mx.pad(x, [(0, 0), (0, 0), (0, ph - hidden)])
+    a = nn.gelu_approx(x @ gate.astype(mx.float32).swapaxes(-1, -2)) * (x @ up.astype(mx.float32).swapaxes(-1, -2))
+    want = a @ down.astype(mx.float32).swapaxes(-1, -2)
+    g, u = mx.split(xp @ gu.astype(mx.float32).swapaxes(-1, -2), 2, axis=-1)
+    got = (nn.gelu_approx(g) * u) @ dn.astype(mx.float32).swapaxes(-1, -2)
+    assert mx.allclose(got[..., :hidden], want, atol=1e-5, rtol=1e-4).item()
+    assert mx.all(got[..., hidden:] == 0).item()
+    assert mx.all(g[..., inter:] == 0).item() and mx.all(u[..., inter:] == 0).item()
+    gram = x.swapaxes(-1, -2) @ x
+    padded = pad_gram(gram, ph)
+    assert mx.array_equal(padded[..., :hidden, :hidden], gram).item()
+    assert mx.all(padded[..., hidden:, :] == 0).item()
+    assert mx.all(padded[..., :, hidden:] == 0).item()
+
+
+def test_gemma4_moe_stream_writer_pads_experts_and_grams(monkeypatch):
+    from omlx.oqh.gemma4_moe import pad_expert_weights
+
+    hidden, inter = 2816, 704
+    gate = mx.ones((1, inter, hidden), mx.float16)
+    up = gate * 2
+    down = mx.ones((1, hidden, inter), mx.float16) * 3
+    base = "model.layers.0.experts.switch_glu"
+    items = [(f"{base}.{proj}_proj", SimpleNamespace(weight=w)) for proj, w in (("gate", gate), ("up", up), ("down", down))]
+    instance = object.__new__(writer.OqhWriter)
+    instance.scheme = SimpleNamespace(pad_experts=True)
+    instance.shapes = {name: mod.weight.shape for name, mod in items}
+    instance.done = set()
+    instance._min_tiles = 1
+    instance._step_while = lambda _: None
+    outputs = {}
+    instance._start = lambda path, w, gram, key, factors, **kw: outputs.update({path: (w, gram, kw)})
+    collector = SimpleNamespace(switch_gram=lambda owner, a, b: mx.ones((b - a, hidden if owner == "gate" else inter, hidden if owner == "gate" else inter)))
+    monkeypatch.setattr(oq, "_float_experts", lambda module, a, b: module.weight[a:b])
+    instance._experts(collector, "gate", items[:2])
+    instance._experts(collector, "down", items[2:])
+    gu, dn = pad_expert_weights(gate, up, down)
+    assert mx.array_equal(outputs[f"{base}.gate_up_proj"][0], gu).item()
+    assert mx.array_equal(outputs[f"{base}.down_proj"][0], dn).item()
+    for proj, logical, padded in (("gate_up_proj", hidden, 3072), ("down_proj", inter, 768)):
+        _, gram, kw = outputs[f"{base}.{proj}"]
+        assert gram.shape == (1, padded, padded)
+        assert mx.all(gram[..., :logical, :logical] == 1).item()
+        assert mx.all(gram[..., logical:, :] == 0).item()
+        assert mx.all(gram[..., :, logical:] == 0).item()
+        assert kw["span"] == (0, 1)
+    assert instance.done == set(instance.shapes)

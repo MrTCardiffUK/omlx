@@ -19,6 +19,7 @@ import numpy as np
 
 from .. import oq
 from . import quantize, targets
+from .gemma4_moe import pad_matrix, pad_gram, padded_dims
 
 _MIN_TILES = 16384
 _HELPER_MIN_TILES = 65536
@@ -213,7 +214,44 @@ class OqhWriter:
             w = mx.concatenate([wg, wu])[None]
             self._start(f"{base}.gate_up_proj", w, gram, gate, factors, experts=False)
 
+    def _gemma_padded_experts(self, collector, owner, items) -> None:
+        """Capture original expert Grams, then pad weight and Gram before encoding."""
+        by = {targets.expert_projection(n)[1]: (n, m) for n, m in items}
+        if set(by) == {"gate", "up"}:
+            key, gm = by["gate"]
+            _, um = by["up"]
+            n_exp, inter, hidden = self.shapes[key]
+            ph, pi = padded_dims(hidden, inter)
+            proj, n, k, shared = "gate_up_proj", 2 * pi, ph, True
+
+            def weights(a, b):
+                return mx.concatenate([
+                    pad_matrix(oq._float_experts(m, a, b), pi, ph)
+                    for m in (gm, um)
+                ], axis=1)
+        elif set(by) == {"down"}:
+            key, dm = by["down"]
+            n_exp, hidden, inter = self.shapes[key]
+            ph, pi = padded_dims(hidden, inter)
+            proj, n, k, shared = "down_proj", ph, pi, False
+
+            def weights(a, b):
+                return pad_matrix(oq._float_experts(dm, a, b), ph, pi)
+        else:
+            raise ValueError("Gemma padded experts require a paired gate/up or a down projection")
+        base = targets.expert_projection(key)[0]
+        step = max(1, _RANGE_FLOAT32_BYTES // (4 * k * (n + k)))
+        for a in range(0, n_exp, step):
+            b = min(n_exp, a + step)
+            gram = pad_gram(collector.switch_gram(owner, a, b), k)
+            self._start(f"{base}.{proj}", weights(a, b), gram, key, {}, experts=True,
+                        shared_isign=shared, span=(a, n_exp))
+            self._step_while(self._min_tiles)
+        self.done.update(n for n, _ in items)
+
     def _experts(self, collector, owner, items) -> None:
+        if self.scheme.pad_experts:
+            return self._gemma_padded_experts(collector, owner, items)
         by = {targets.expert_projection(n)[1]: (n, m) for n, m in items}
         n_exp = int(items[0][1].weight.shape[0])
         self.done.update(n for n, _ in items)

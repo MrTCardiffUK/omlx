@@ -169,6 +169,7 @@ class Scheme:
     group_scales: bool = False
     interleaved_gate_up: bool = False
     gated_experts: bool = True
+    pad_experts: bool = False
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -364,7 +365,7 @@ def price(shape: tuple, bits: int, group_size: int | None = None) -> int:
 TRELLIS_LADDER = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
 _TRELLIS_RATE = {"t2": 2, "t2p5": 2.5, "t3": 3, "t3p5": 3.5, "t4": 4, "t5": 5, "t6": 6}
 _ROUTED_UNIT = re.compile(
-    r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w13|w[123])$"
+    r"^(?P<pre>.+\.(?:switch_mlp|switch_glu|experts))\.(?P<proj>(?:gate|up|down)_proj|w13|w[123])$"
 )
 _PROJ = {"gate_proj": "gate", "up_proj": "up", "down_proj": "down", "w1": "gate"}
 _PROJ.update({"w3": "up", "w2": "down", "gate": "gate", "up": "up", "down": "down"})
