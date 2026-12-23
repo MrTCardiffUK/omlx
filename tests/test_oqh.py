@@ -1058,6 +1058,25 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
         set_verify_qmm_armed(False)
 
 
+@pytest.mark.parametrize("k", [2048, 2560, 4096, 10240])
+@pytest.mark.parametrize("code", ["t4", "t5", "t6"])
+def test_gemma4_trellis_linear_matches_decoded_weights(code, k):
+    rng = np.random.default_rng(123)
+    tensors, dense = _trellis_matrix(rng, code, 128, k)
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    weight = mx.array(dense.astype(np.float32))
+    for rows in (1, 4, 40, 128):
+        values = mx.array(rng.standard_normal((rows, k)).astype(np.float32))
+        for dtype in (mx.bfloat16, mx.float16):
+            x = values.astype(dtype)
+            got = linear(x)
+            want = x.astype(mx.float32) @ weight.T
+            assert got.dtype == dtype
+            assert _rel(got, want) < 0.02
+            error = got.astype(mx.float32) - want
+            assert mx.sqrt(mx.mean(error**2) / mx.mean(want**2)).item() < 0.01
+
+
 def _live(count):
     return mx.array([count], dtype=mx.uint32)
 
