@@ -23,6 +23,8 @@ The initial table above illustrates a simplified group-scale budget; the product
 
 A 512 × 448 fixture padded to 512 × 512 is feasible under the actual row-scale planning path; retain the original infeasible miniature case as a negative test. This is a mixed-precision oQ2h recipe, not a promise of literal 2 bits for every tensor.
 
+The revised four-test preflight passed (real-size row-scale planning, rejection of infeasible budget, streamed miniature conversion and strict load/prefill/decode for both normalized and packed source layouts). Two actual source layers also passed strict-load and routed-capture checks. The full oQ2h conversion started; completion, real model inference, and benchmark quality are still pending.
+
 ## Integration checklist
 
 - [ ] Integrate and audit the experimental Gemma 4 26B-A4B support in the downstream model registry and quantizer.
