@@ -187,6 +187,40 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     assert.equal(app.oqPreserveMtp, false);
     app.oqSelectedModelPath = 'source';
     assert.equal((await refreshed()).preserve_mtp, 'true');
+    app.oqModels = [...app.oqModels, {
+        path: 'gemma', model_type: 'gemma4', is_vlm: true,
+        oqh_supported: true, oqh_max_level: 8, oqh_pad_experts: true,
+    }];
+    app.oqSelectedModelPath = 'gemma';
+    app.oqLevel = 8;
+    app.oqDtype = 'bfloat16';
+    app.oqTextOnly = false;
+    await refreshed();
+    assert.equal(app.oqSelectedModelSupportsOqh(), true);
+    app.oqPrecision = 'oqh';
+    const gemma = await refreshed();
+    assert.deepEqual([gemma.oq_level, gemma.hadamard, gemma.dtype, gemma.text_only],
+                     ['4', 'true', 'float16', 'true']);
+    const labels = Array.from(app.oqAvailableLevels(), level => app.oqLevelLabel(level));
+    for (const label of ['oQ2h', 'oQ4h', 'oQ6h']) assert.ok(labels.includes(label));
+    assert.ok(!labels.includes('oQ8h'));
+    app.oqLevel = 2;
+    await new Promise(setImmediate);
+    assert.equal(app.oqCanStart(), false);
+    await refreshed();
+    assert.equal(app.oqCanStart(), true);
+    let payload;
+    alpineContext.fetch = async (_url, init) => {
+        payload = JSON.parse(init.body);
+        return {ok: false, json: async () => ({detail: 'stop'})};
+    };
+    await app.startOQQuantization();
+    assert.deepEqual([payload.oq_level, payload.hadamard, payload.dtype, payload.text_only],
+                     [2, true, 'float16', true]);
+    app.oqPrecision = 'oqe';
+    await new Promise(setImmediate);
+    assert.equal(app.oqDtype, 'bfloat16');
+    assert.equal(app.oqTextOnly, false);
     console.log('PASS: every oQ output option refreshes the size estimate, and Preserve MTP follows the source');
 })().catch(error => {console.error(error); process.exitCode = 1});
 

@@ -665,6 +665,7 @@
             oqPreserveNgram: false,
             oqMtpAssistantPath: '',
             oqPrecision: 'oqe',
+            _oqPreviousOutput: null,
             oqeReuseImatrixCache: true,
             oqeImatrixCachePath: '',
             oqeStrictImatrix: false,
@@ -8618,6 +8619,7 @@
                 return {
                     model_path: this.oqSelectedModelPath,
                     oq_level: this.oqLevel,
+                    ...(this.oqPrecision !== 'oq' && {hadamard: this.oqPrecision === 'oqh'}),
                     group_size: 64,
                     text_only: this.oqTextOnly,
                     dtype: this.oqDtype,
@@ -8629,7 +8631,7 @@
             },
 
             async startOQQuantization() {
-                if (!this.oqSelectedModelPath || this.oqStarting) return;
+                if (!this.oqCanStart()) return;
                 this.oqError = '';
                 this.oqSuccess = '';
                 this.oqStarting = true;
@@ -8640,7 +8642,6 @@
                     };
                     if (this.oqPrecision !== 'oq') {
                         payload.enhanced = true;
-                        payload.hadamard = this.oqPrecision === 'oqh';
                         payload.imatrix_reuse_cache = this.oqeReuseImatrixCache;
                         payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
                         payload.imatrix_strict = this.oqeStrictImatrix;
@@ -8796,12 +8797,40 @@
                 return this.oqSelectedModelHasNgramTable() && this.oqPreserveNgram;
             },
 
+            oqPaddedExperts() {
+                return this.oqPrecision === 'oqh' && this.oqModels.some(m =>
+                    m.path === this.oqSelectedModelPath && m.oqh_supported && m.oqh_pad_experts);
+            },
+
+            oqCanStart() {
+                return !!this.oqSelectedModelPath && !this.oqStarting
+                    && (!this.oqPaddedExperts() || !!this.oqEstimate);
+            },
+
             oqAvailableLevels() {
-                return this.oqSelectedModelType() === 'deepseek_v41'
+                const levels = this.oqSelectedModelType() === 'deepseek_v41'
                     ? [2, 2.5, 2.7, 3, 4] : [2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8];
+                if (!this.oqPaddedExperts()) return levels;
+                return levels.filter(level => this.oqSelectedModelSupportsOqh(level));
             },
 
             oqApplyModelPolicy() {
+                if (this.oqPaddedExperts()) {
+                    if (this._oqPreviousOutput?.path !== this.oqSelectedModelPath) {
+                        this._oqPreviousOutput = {
+                            path: this.oqSelectedModelPath,
+                            dtype: this._oqPreviousOutput?.dtype ?? this.oqDtype,
+                            textOnly: this._oqPreviousOutput?.textOnly ?? this.oqTextOnly,
+                        };
+                        this.oqDtype = 'float16';
+                        this.oqTextOnly = this.oqSelectedModelIsVLM();
+                    }
+                    if (!this.oqAvailableLevels().includes(this.oqLevel)) this.oqLevel = 4;
+                } else if (this._oqPreviousOutput) {
+                    this.oqDtype = this._oqPreviousOutput.dtype;
+                    this.oqTextOnly = this._oqPreviousOutput.textOnly;
+                    this._oqPreviousOutput = null;
+                }
                 if (this.oqSelectedModelType() !== 'deepseek_v41') return;
                 if (!this.oqAvailableLevels().includes(this.oqLevel)) this.oqLevel = 4;
                 this.oqDtype = 'bfloat16';
@@ -8813,10 +8842,11 @@
                 return `oQ${level}${{oq: '', oqe: 'e', oqh: 'h'}[this.oqPrecision]}`;
             },
 
-            oqSelectedModelSupportsOqh() {
+            oqSelectedModelSupportsOqh(level) {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 if (!model?.oqh_supported) return false;
-                return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
+                if (level == null && model.oqh_pad_experts) return true;
+                return model.oqh_max_level == null || (level ?? this.oqLevel) < model.oqh_max_level;
             },
 
             oqApplyPrecisionSupport() {
@@ -8887,7 +8917,7 @@
             _oqEstimateTimer: null,
 
             oqEstimatedBpw() {
-                return this.oqEstimate?.effective_bpw?.toFixed(1) || '';
+                return this.oqEstimate?.effective_bpw?.toFixed(this.oqPaddedExperts() ? 2 : 1) || '';
             },
 
             oqEstimatedOutputSize() {

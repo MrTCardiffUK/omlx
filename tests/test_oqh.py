@@ -2906,11 +2906,37 @@ def test_gemma4_moe_plan_accounts_for_padded_experts():
         assert plan["groups"]["routed"]["bytes"] == expected <= plan["groups"]["routed"]["budget"]
 
 
-@pytest.mark.parametrize("level", [4, 6])
-@pytest.mark.parametrize("streamed,raw_vlm", [(False, False), (True, False), (True, True)])
+def test_gemma4_26b_oq2h_row_scale_budget():
+    shapes = {
+        f"language_model.model.layers.{layer}.experts.switch_glu.{proj}_proj":
+        (128, 2816, 704) if proj == "down" else (128, 704, 2816)
+        for layer in range(30)
+        for proj in ("gate", "up", "down")
+    }
+    affine = dict.fromkeys(shapes, {"bits": 2, "group_size": 64, "mode": "affine"})
+    group_size = targets.GEMMA4_MOE.group_size(2)
+    widths = targets.reinvest(shapes, affine, {}, group_size)
+    plan = targets.trellis_plan(widths, shapes, {}, group_size, pad_experts=True)
+    assert plan["groups"]["routed"] == {
+        "budget": 7_106_252_032, "bytes": 7_094_635_776, "units": 30,
+    }
+
+
+@pytest.mark.parametrize(
+    "level,streamed,raw_vlm",
+    [(2, None, False), (2, None, True)]
+    + [
+        (level, stream, raw)
+        for level in (4, 6)
+        for stream, raw in ((False, False), (True, False), (True, True))
+    ],
+)
 def test_gemma4_moe_complete_mini_checkpoint(tmp_path, monkeypatch, level, streamed, raw_vlm):
     from mlx_lm.models import gemma4
     config = _tiny_gemma4_moe_config()
+    text = config["text_config"]
+    if level == 2:
+        text.update(hidden_size=512, moe_intermediate_size=448)
     mx.random.seed(7)
     source = gemma4.Model(gemma4.ModelArgs.from_dict(config))
     source.set_dtype(mx.bfloat16)
@@ -2949,7 +2975,13 @@ def test_gemma4_moe_complete_mini_checkpoint(tmp_path, monkeypatch, level, strea
     monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *a, **kw: object())
     monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
-    oq.quantize_oq_streaming(str(src), str(out), level, text_only=raw_vlm, hadamard=True, dtype="float16", stream_calibration=streamed, imatrix_num_samples=8, imatrix_seq_length=32, sensitivity_map_override={0: 1.0, 1: 1.0})
+    options = dict(text_only=raw_vlm, hadamard=True, dtype="float16")
+    estimate = oq.estimate_bpw_and_size(str(src), level, **options)
+    oq.quantize_oq_streaming(
+        str(src), str(out), level, **options, stream_calibration=streamed,
+        imatrix_num_samples=8, imatrix_seq_length=32,
+        sensitivity_map_override=None if level == 2 else {0: 1.0, 1: 1.0},
+    )
     built = json.loads((out / "config.json").read_text())
     assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
     require_native(built)
@@ -2957,8 +2989,14 @@ def test_gemma4_moe_complete_mini_checkpoint(tmp_path, monkeypatch, level, strea
     model, _ = load_model(out, lazy=False, strict=True)
     experts = [(name, mod) for name, mod in model.named_modules() if isinstance(mod, TrellisExperts)]
     assert len(experts) == 2 and all(name.endswith("experts.switch_glu") for name, _ in experts)
-    assert all(mod._logical_hidden == 256 for _, mod in experts)
-    assert all(mod.gate_up_proj.tq_rscale.shape[1] == 512 for _, mod in experts)
+    assert all(mod._logical_hidden == text["hidden_size"] for _, mod in experts)
+    padded_rows = 1024 if level == 2 else 512
+    assert all(mod.gate_up_proj.tq_rscale.shape[1] == padded_rows for _, mod in experts)
+    payload = sum(
+        value.nbytes for file in out.glob("*.safetensors")
+        for value in mx.load(str(file)).values()
+    )
+    assert estimate["output_size_bytes"] == payload
     ids = tokens[:1, :24]
     logits = model(ids)
     cache = make_prompt_cache(model)

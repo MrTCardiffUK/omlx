@@ -630,6 +630,19 @@ def trellis_plan(
     return {"tensors": tensors, "groups": report}
 
 
+def trellis_size(tensors: dict, shapes: dict, pad_experts: bool) -> int:
+    """Price the fused outputs of complete units remaining in Trellis format."""
+    units: dict[str, dict] = {}
+    for path, spec in tensors.items():
+        key = (_unit_of(path), spec["code"])
+        units.setdefault(key, {})[path] = shapes[path]
+    return sum(
+        trellis_bytes(shape, code, shared)
+        for (_, code), unit in units.items()
+        for _, shape, shared in trellis_outputs(unit, pad_experts)
+    )
+
+
 def affine_blocks(
     plan: dict,
     shapes: dict,
@@ -665,13 +678,8 @@ def affine_blocks(
         members = blocks[key]
         if any(tensors[p]["code"] != top for p in members):
             continue
-        units: dict[str, dict] = {}
-        for p in members:
-            units.setdefault(_unit_of(p), {})[p] = shapes[p]
-        trellis = sum(
-            trellis_bytes(s, top, sh)
-            for u in units.values()
-            for _, s, sh in trellis_outputs(u, pad_experts)
+        trellis = trellis_size(
+            {p: tensors[p] for p in members}, shapes, pad_experts
         )
         cost = sum(_affine_bytes(shapes[p], affine[p]) for p in members) - trellis
         if cost > left:

@@ -4179,6 +4179,7 @@ def estimate_bpw_and_size(
     text_only: bool = False,
     dtype: str = "bfloat16",
     mtp_assistant_model_path: str = "",
+    hadamard: bool = False,
 ) -> dict:
     """Calculate precise effective bpw and output size by scanning actual tensors.
 
@@ -4196,6 +4197,7 @@ def estimate_bpw_and_size(
         group_size: Quantization group size.
         text_only: Omit vision and audio tensors from the output.
         dtype: Output dtype used by the streaming exporter.
+        hadamard: Include the padded expert layout of Gemma MoE oQh outputs.
         mtp_assistant_model_path: Add the donor head's stored bytes to the
             output size. Effective bpw describes the weights priced by oQ.
 
@@ -4413,9 +4415,17 @@ def estimate_bpw_and_size(
             mistral_large5_oq.routed_up_formats(named_shapes)
         )
 
-    total_params = 0
-    total_weighted_bits = 0
+    trellis = {}
     total_output_bytes = 0
+    scheme = oqh_targets.scheme_for(config) if hadamard else None
+    if scheme and scheme.pad_experts:
+        codes, shapes, _ = _plan_oqh_tensors(
+            named_shapes, config, oq_level, group_size, _source_quant_info
+        )
+        trellis = codes["tensors"]
+        total_output_bytes = oqh_targets.trellis_size(trellis, shapes, scheme.pad_experts)
+
+    total_params = 0
 
     for name, (shape, _dtype) in logical.items():
         n_elements = 1
@@ -4423,6 +4433,8 @@ def estimate_bpw_and_size(
             n_elements *= d
 
         total_params += n_elements
+        if name.removesuffix(".weight") in trellis:
+            continue
         bits, gs, mode = (None, None, None)
         if _should_quantize_tensor(name, shape) and not (
             preserve_ngram_table
@@ -4459,12 +4471,11 @@ def estimate_bpw_and_size(
             )
             tensor_bytes = n_elements * (4 if fp32 else 2)
         total_output_bytes += tensor_bytes
-        total_weighted_bits += tensor_bytes * 8
 
     for k in ("_oq_use_budget_plan", "_oq_boost_map", "_oq_sensitivity_map"):
         config.pop(k, None)
 
-    effective_bpw = total_weighted_bits / max(total_params, 1)
+    effective_bpw = total_output_bytes * 8 / max(total_params, 1)
 
     # Fractional-level correction: the expert down_proj boost is not
     # visible in pre-sanitize scans of fused layouts (gate_up_proj-style
@@ -7871,10 +7882,13 @@ def quantize_oq_streaming(
 
     imatrix_data: OQImatrixData | None = None
     imatrix_report: dict[str, Any] | None = None
+    gemma_moe = _is_gemma4_moe_stream(config)
+    if stream_calibration is None and hadamard and gemma_moe:
+        stream_calibration = True
     streamed = _resolve_stream_calibration(
         stream_calibration,
         model_exceeds_ram=_model_requires_proxy,
-        model_type=("gemma4_moe" if _is_gemma4_moe_stream(config) else str(config.get("model_type", ""))),
+        model_type="gemma4_moe" if gemma_moe else str(config.get("model_type", "")),
         block_fp8=_block_fp8_source(config),
         mxfp4_routed=_ling_mxfp4_routed_source(config),
     )
@@ -8237,58 +8251,13 @@ def quantize_oq_streaming(
         )
 
     # oQh widths of the decoder linears, from the bytes the affine plan gives them.
-    oqh_plan: dict[str, int] = {}
+    oqh_plan = {}
     if hadamard:
-        oqh_shapes = {
-            path: shape
-            for path, shape in named_shapes.items()
-            if _ernie5_5_fixed_spec(path, config)
-        }
-        oqh_shapes.update(_budgeted_shapes(named_shapes, config))
-        oqh_plan = _plan_oqh_bits(
-            oqh_shapes,
-            config,
-            oq_level,
-            group_size,
-            all_weights.source_quant_info,
+        oqh_codes, oqh_shapes, moved = _plan_oqh_tensors(
+            named_shapes, config, oq_level, group_size, all_weights.source_quant_info
         )
-        oqh_codes = oqh_targets.trellis_plan(
-            oqh_plan,
-            oqh_shapes,
-            config.get("_oq_sensitivity_map") or {},
-            oqh_targets.scheme_for(config).group_size(oq_level),
-            config.get("_oq_routed_sensitivity_map"),
-            pad_experts=oqh_targets.scheme_for(config).pad_experts,
-        )
-        top = {"bits": 8, "group_size": _OQ_DEFAULT_GROUP_SIZE, "mode": "affine"}
-        as_top = {
-            **config,
-            "_oq_boost_map": {
-                **config["_oq_boost_map"],
-                **dict.fromkeys(oqh_codes["tensors"], top),
-            },
-        }
-        affine = {}
-        for path in oqh_codes["tensors"]:
-            bits, gs, mode = _get_predicate_bits(
-                f"{path}.weight", as_top, oq_level, group_size
-            )
-            src_info = all_weights.source_quant_info(f"{path}.weight")
-            if src_info is not None and bits >= src_info["bits"]:
-                bits, gs, mode = (src_info[k] for k in ("bits", "group_size", "mode"))
-            affine[path] = {"bits": bits, "group_size": gs, "mode": mode}
-        moved = oqh_targets.affine_blocks(
-            oqh_codes,
-            oqh_shapes,
-            config["_oq_sensitivity_map"],
-            affine,
-            config.get("_oq_routed_sensitivity_map"),
-            pad_experts=oqh_targets.scheme_for(config).pad_experts,
-        )
-        for path in moved:
-            del oqh_plan[path], oqh_codes["tensors"][path]
-            config["_oq_boost_map"][path] = top
-        logger.info(f"oQ{oq_level:g}: oQh {len(moved)} targets move to 8-bit")
+        oqh_plan = oqh_codes["tensors"]
+        logger.info(f"oQ{oq_level:g}: oQh {moved} targets move to 8-bit")
         for name, group in oqh_codes["groups"].items():
             logger.info(
                 f"oQ{oq_level:g}: oQh {name} {group['units']} units, "
@@ -12820,6 +12789,62 @@ def _plan_oqh_bits(
         scheme.group_size(oq_level),
         config.get("_oq_routed_sensitivity_map"),
     )
+
+
+def _plan_oqh_tensors(named_shapes, config, oq_level, group_size, source_quant_info):
+    scheme = oqh_targets.scheme_for(config)
+    oqh_shapes = {
+        path: shape
+        for path, shape in named_shapes.items()
+        if _ernie5_5_fixed_spec(path, config)
+    }
+    oqh_shapes.update(_budgeted_shapes(named_shapes, config))
+    oqh_plan = _plan_oqh_bits(
+        oqh_shapes,
+        config,
+        oq_level,
+        group_size,
+        source_quant_info,
+    )
+    if scheme.pad_experts and not oqh_plan:
+        raise ValueError("No complete Gemma 4 expert projections found for oQh")
+    oqh_codes = oqh_targets.trellis_plan(
+        oqh_plan,
+        oqh_shapes,
+        config.get("_oq_sensitivity_map") or {},
+        scheme.group_size(oq_level),
+        config.get("_oq_routed_sensitivity_map"),
+        pad_experts=scheme.pad_experts,
+    )
+    top = {"bits": 8, "group_size": _OQ_DEFAULT_GROUP_SIZE, "mode": "affine"}
+    as_top = {
+        **config,
+        "_oq_boost_map": {
+            **config["_oq_boost_map"],
+            **dict.fromkeys(oqh_codes["tensors"], top),
+        },
+    }
+    affine = {}
+    for path in oqh_codes["tensors"]:
+        bits, gs, mode = _get_predicate_bits(
+            f"{path}.weight", as_top, oq_level, group_size
+        )
+        src_info = source_quant_info(f"{path}.weight")
+        if src_info is not None and bits >= src_info["bits"]:
+            bits, gs, mode = (src_info[k] for k in ("bits", "group_size", "mode"))
+        affine[path] = {"bits": bits, "group_size": gs, "mode": mode}
+    moved = oqh_targets.affine_blocks(
+        oqh_codes,
+        oqh_shapes,
+        config["_oq_sensitivity_map"],
+        affine,
+        config.get("_oq_routed_sensitivity_map"),
+        pad_experts=scheme.pad_experts,
+    )
+    for path in moved:
+        del oqh_codes["tensors"][path]
+        config["_oq_boost_map"][path] = top
+    return oqh_codes, oqh_shapes, len(moved)
 
 
 def _write_oqh_output(

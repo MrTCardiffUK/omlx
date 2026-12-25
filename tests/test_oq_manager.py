@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
 import pytest
 
 import omlx.admin.routes as admin_routes
@@ -79,6 +80,45 @@ class TestOQManagerUpdateModelDirs:
 
         manager.update_model_dirs([str(second_fp_model_dir), str(fp_model_dir)])
         assert manager._output_dir == second_fp_model_dir
+
+
+@pytest.mark.asyncio
+async def test_gemma_moe_estimate_rejects_infeasible_padding(tmp_path):
+    source = tmp_path / "gemma"
+    source.mkdir()
+    config = {
+        "model_type": "gemma4",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 1,
+            "hidden_size": 256,
+            "moe_intermediate_size": 192,
+            "num_experts": 4,
+            "top_k_experts": 2,
+            "enable_moe_block": True,
+            "attention_k_eq_v": True,
+            "use_double_wide_mlp": False,
+            "hidden_activation": "gelu_pytorch_tanh",
+        },
+    }
+    (source / "config.json").write_text(json.dumps(config))
+    base = "language_model.model.layers.0.experts.switch_glu."
+    mx.save_safetensors(
+        str(source / "model.safetensors"),
+        {
+            base + "gate_proj.weight": mx.zeros((4, 192, 256)),
+            base + "up_proj.weight": mx.zeros((4, 192, 256)),
+            base + "down_proj.weight": mx.zeros((4, 256, 192)),
+        },
+    )
+    manager = OQManager(model_dirs=[str(tmp_path)])
+    models, _ = await manager.list_quantizable_models()
+    assert models[0]["oqh_supported"] is True
+    assert models[0]["oqh_pad_experts"] is True
+    with pytest.raises(admin_routes.HTTPException) as exc:
+        await admin_routes.estimate_oq(str(source), 2, hadamard=True)
+    assert exc.value.status_code == 400
+    assert "exceed the planned bytes" in exc.value.detail
 
 
 class TestOQManagerMxfp8Discovery:

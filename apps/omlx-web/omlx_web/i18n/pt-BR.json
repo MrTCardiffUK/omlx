@@ -457,6 +457,7 @@
   "models.oq.precision_oqh": "oQh (alta precisão)",
   "models.oq.precision_oq_help": "Modelo MLX padrão.",
   "models.oq.precision_oqe_help": "Modelo MLX padrão com arredondamento melhor. Recomendado.",
+  "models.oq.gemma_moe_oqh": "O Gemma 4 MoE usa precisão mista. A estimativa inclui o preenchimento automático das matrizes dos especialistas. Nas configurações avançadas, FP16 e saída somente de texto vêm selecionados por padrão.",
   "models.oq.precision_oqh_help": "O mais preciso com poucos bits. Funciona apenas no oMLX.",
   "models.oq.precision_oqh_time_warning": "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
   "models.oq.search_helpers": "Buscar nos auxiliares CUDA",

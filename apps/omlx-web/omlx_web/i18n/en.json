@@ -457,6 +457,7 @@
   "models.oq.precision_oqh": "oQh (high precision)",
   "models.oq.precision_oq_help": "Standard MLX model.",
   "models.oq.precision_oqe_help": "Standard MLX model, better rounding. Recommended.",
+  "models.oq.gemma_moe_oqh": "Gemma 4 MoE uses mixed precision. Estimates include automatic expert padding. FP16 and text-only output are selected by default in Advanced Settings.",
   "models.oq.precision_oqh_help": "Most accurate at low bits. Runs only in oMLX.",
   "models.oq.precision_oqh_time_warning": "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
   "models.oq.search_helpers": "Search on CUDA helpers",

@@ -10529,6 +10529,7 @@ async def estimate_oq(
     text_only: bool = False,
     dtype: str = "bfloat16",
     mtp_assistant_model_path: str = "",
+    hadamard: bool = False,
     is_admin: bool = Depends(require_admin),
 ):
     """Estimate effective bpw and output size for a model at given oQ level."""
@@ -10543,6 +10544,7 @@ async def estimate_oq(
             preserve_ngram_table=preserve_ngram_table,
             text_only=text_only,
             dtype=dtype,
+            hadamard=hadamard,
             mtp_assistant_model_path=mtp_assistant_model_path,
         )
         return result

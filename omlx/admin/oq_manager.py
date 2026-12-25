@@ -275,6 +275,7 @@ class OQManager:
                             has_mtp = _has_mtp_heads(
                                 config
                             ) and _checkpoint_has_mtp_weights(path)
+                            scheme = oqh_targets.scheme_for(config)
                             info = {
                                 "name": display_name,
                                 "path": str(path),
@@ -293,9 +294,8 @@ class OQManager:
                                 "has_bundled_dspark": bundled_inkling2_dspark_path(path)
                                 is not None,
                                 "oqh_supported": oqh_targets.supports(config),
-                                "oqh_max_level": getattr(
-                                    oqh_targets.scheme_for(config), "max_level", None
-                                ),
+                                "oqh_max_level": scheme.max_level if scheme else None,
+                                "oqh_pad_experts": bool(scheme and scheme.pad_experts),
                                 "hidden_size": tc.get("hidden_size")
                                 or config.get("hidden_size")
                                 or (tc.get("dim") if is_v41 else 0)

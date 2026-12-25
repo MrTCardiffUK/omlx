@@ -457,6 +457,7 @@
   "models.oq.precision_oqh": "oQh（高精度）",
   "models.oq.precision_oq_help": "标准 MLX 模型。",
   "models.oq.precision_oqe_help": "标准 MLX 模型，舍入更精细。推荐。",
+  "models.oq.gemma_moe_oqh": "Gemma 4 MoE 使用混合精度。预估大小已包含专家矩阵的自动填充。高级设置中默认选择 FP16 和仅文本输出。",
   "models.oq.precision_oqh_help": "低比特时最精确。仅在 oMLX 中运行。",
   "models.oq.precision_oqh_time_warning": "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
   "models.oq.search_helpers": "在 CUDA 辅助设备上搜索",
