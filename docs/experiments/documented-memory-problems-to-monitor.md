@@ -3,7 +3,7 @@
 **Last reviewed:** 26 December 2026  
 **Scope:** upstream oMLX (`jundot/omlx`), with relevance to our downstream Hermes/Hindsight experiments. This is a reference/watchlist, not a claim that every upstream report has the same root cause. Statuses are as of the review date.
 
-**Latest result** · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
+**Latest result** · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
 
 ## Our reproduced behaviour
 
@@ -75,7 +75,7 @@ v0.8.9 also contains independent long-session/batched-cache memory improvements 
 
 The five Hindsight models stayed resident through concurrent synthetic requests on both builds. No prefill rejection, 507 or timeout occurred. Defer #6848. Its proposed 300 s wait can consume Hindsight's entire nominal LLM timeout, and it addresses a different failure path.
 
-**Next priority** is to isolate the effect of the short prefix split on the next full step under the same guard target (#4057 / #5223). Keep cross-model load admission (#1970), sustained Inkling growth (#5539) and shared Metal queue regressions (#4224) separate. No changes were deployed.
+**Next priority at that review** was to isolate the effect of the short prefix split on the next full step under the same guard target (#4057 / #5223). Keep cross-model load admission (#1970), sustained Inkling growth (#5539) and shared Metal queue regressions (#4224) separate. No changes were deployed.
 
 ### Wider regression check
 
@@ -90,3 +90,9 @@ The default `python -m pytest` run on the patched deployed tree on the Ultra com
 | Disk capacity, missing MCP module and Torch startup | 4 |
 
 Keep these failures separate from the #4501 decision. In particular the Gemma checkpoint failures deserve separate compatibility review before treating this runtime as a general release candidate.
+
+## Prefix-boundary follow-up on downstream 0.8.9 — 26 December 2026
+
+[Matched measurements and controlled scheduler replay](inkling-prefill-prefix-boundaries-089-20261226.md) confirm a width effect consistent with [#4057](https://github.com/jundot/omlx/issues/4057). With 2,048 tokens restored, the original 836 + 1,212 split raised the following 2,048-token estimate from 6.63 to 7.19 GiB. Tracker growth also increased from 4.37 to 4.87 GiB. At the historical 32.19 GiB target, both shapes evicted idle Gemma. The aligned shape did so one step earlier because the previous prompt's 909-token tail set the last-rate estimate. No generic reclaim charge contributed.
+
+For any future predictor trial, include both the previous request tail and the current shared-prefix split. Verify actual restored length, cache-store completion, the guard target and both predictor terms. Check cold-start underestimation too. Keep the split deployment. No predictor patch was applied.
