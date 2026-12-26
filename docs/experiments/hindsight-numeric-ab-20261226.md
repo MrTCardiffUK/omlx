@@ -37,3 +37,35 @@ The blocker is the **test harness**, not evidence of a model failure or a numeri
 The user authorized proceeding after the harness blocker. The failed attempt's artifacts and disposable bank are preserved. A fresh baseline/tuned run was staged with the same installed native 0.8.7 runtime, deployed Hindsight 1.4.1 image, all five models, model options, fixture selection and numeric A/B settings. The launcher checks the image and full non-secret configuration against the original baseline manifest (only the four intended numeric values may differ). Fresh caches and isolated databases per phase; safe memory guard active.
 
 The capture-only plug-in now recognizes exactly four reviewed grading call sites in the pinned source: retain fidelity trap (417, false placeholder) and correctness (425, true placeholder); consolidation trap (414, false placeholder) and must (418, true placeholder). Full source paths, function names, fixture IDs and SHA-256 checks guard the mapping. The chosen recall capability uses native retrieval assertions, no judge. Static callsite verification and collect-only preflight selected exactly six cases; both external judge client creation and request execution were explicitly blocked and tested. No production changes or external judge workload. Baseline started; final paired results pending.
+
+
+## Completed paired numerical A/B — second attempt, 26 December 2026
+
+Both jobs completed successfully, six execution-only JUnit cases each, no test errors. Independent manual inspection of nine captured graded criteria per phase plus the native recall assertion gives **5/6 (83.33%) in both phases**. Execution-only green placeholders are not quality passes. Config manifests differ in exactly the four intended values; the deployment image, model routing and model options matched. All five models loaded and actual traces show retain 26B oQ4h, consolidation E4B oQ8e, decision hs-decide-1-flash; local oMLX embedding and reranking exercised.
+
+| Fixture | Baseline wall (s) | Tuned wall (s) | Manual/native result (baseline → tuned) |
+| --- | ---: | ---: | --- |
+| date-borrowed-from-nearby-subject | 15.92 | 15.90 | Pass → pass; customer notification fact identical, no invented date |
+| restatements-merge | 21.49 | 21.50 | Pass → pass; three durable observations with proof aggregation, no growth |
+| repeats-in-one-batch | 7.50 | 6.62 | Fail → fail; duplicate preferences reduced from three observations to two |
+| default-drops-chatter | 8.66 | 9.67 | Pass → pass; migration preserved and all chatter excluded |
+| noise-beside-a-routine | 17.20 | 16.10 | Pass → pass; 10:00 room B current, no unwanted coffee-machine or thanks |
+| paraphrase-dislike | 14.18 | 13.64 | Native pass → pass; cilantro ranked third both times |
+| **Total pytest runtime** | **85.30** | **83.78** | **5/6 both** |
+
+| Metric | Baseline | Tuned |
+| --- | ---: | ---: |
+| Retain calls / LLM time (s) | 1 / 13.040 | 1 / 12.981 |
+| Consolidation calls / LLM time (s) | 7 / 32.792 | 8 / 31.606 |
+| Decision triage calls / duration (s) | 7 / 7.465 | 8 / 5.415 |
+| Non-decision input tokens | 34,878 | 39,093 |
+| Cached non-decision input tokens | 23,180 | 28,446 |
+| Uncached non-decision input tokens | 11,698 | 10,647 |
+| Visible output tokens | 1,255 | 1,222 |
+| Thinking tokens | 0 | 0 |
+| Decision input tokens | 7,428 | 8,371 |
+| Recall reranker candidates / time (s) | 21 / 2.614 | 21 / 2.404 |
+
+All recorded LLM and decision traces successful; no observed retry, timeout, memory guard intervention or model eviction in either phase. Tuned startup had one transient 1.04 s loop-watchdog warning; both completed. Pinned client used a deprecated import endpoint warning for recall, but retrieval worked. No paid judge. One extra consolidation and one extra triage call with the smaller batch; roughly 12% more non-decision input tokens overall, but cached reuse makes uncached input lower. The 1.52 s (1.8%) pytest runtime difference is too small to treat as a robust speed improvement from a single paired run.
+
+**Interpretation:** the configured architecture reliably discarded the routine chatter in these small fixtures and the explicit thinking-disable option was effective. Smaller batches modestly reduced duplication but did not pass the duplicate trap. No timeout/retry occurred, so the changed values were not exercised; recall scored only 21 candidates, so the generic cap of 100 was not stressed (existing medium budget cap already 100). The four settings were tested as a bundle; attribution beyond the directly observed batch-dependent call pattern is not established. Recommend a larger synthetic consolidation workload, retaining this architecture and explicit thinking-disable, before deciding on batch size or deployment. No scale benchmark or Hermes integration initiated. Both exact isolated containers and listeners stopped; fresh synthetic banks, cache and artifacts preserved, live services unchanged.
