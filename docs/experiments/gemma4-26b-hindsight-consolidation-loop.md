@@ -62,8 +62,19 @@ Runtime: oMLX 0.8.7, MLX 0.32.5, mlx-lm 0.32.3.dev8+g0d4d3d04f, mlx-vlm 0.8.1. I
 - [x] Fresh-process 4,096-token prefix restore and cache regeneration.
 - [x] Reconstruct original synthetic request history, recreate off-grid junction.
 - [x] Recreate loop with original junction and diagnostic 960-token cap.
-- [ ] Isolate throttle without off-grid junction; validate a narrow mitigation without relaxing safety limits.
-- [ ] Test actual underlying numerical/correctness fix and regression across 2/4/6-bit and cache restart; only then proceed to Hermes.
+- [x] Isolate throttle without off-grid junction; validate narrow mitigation on 2-bit including process restart without relaxing safety limits.
+- [ ] Test actual underlying numerical/correctness fix; 2-bit candidate history and restart pass, 4/6-bit regressions pending. Only proceed to Hermes after reliability acceptance.
+
+
+## Mitigation candidate (isolated code and regression)
+
+- Forced junction 4,895 + 960-token cap: diagnostic cutoff at 135 s; 20,287 characters, exact prefix of original failure; O1/O3/O4 each repeated 42 times, only F1, zero separate reasoning, no complete JSON.
+- Aligned 960-cap control: 4,096 cached, cap applies to 1,024-token spans (split into two 512-token chunks); valid JSON, F1–F8, 1,857 completion tokens, 50.26 s. This control isolates the interaction rather than throttle alone.
+- Downstream [experimental branch](https://github.com/MrTCardiffUK/omlx/tree/experimental/gemma4-prefix-junction-guard-20261226), scheduler code blob `02ea0c4a206327b27dfca2ee361c4a1813d73b9f`, two unit tests pass in the native environment. It narrowly disables optional junction planning for the three named 26B oQh-fp16 packs; ordinary prefix restore, block and terminal snapshots, and adaptive safety remain enabled. This is not a root-cause fix and does not repair existing bad blocks.
+- Actual patched 2-bit three-request regression: 4,096 restored, common prefix 4,895, junction 0, diagnostic 960 cap verified, all eight facts, valid JSON, 1,362 completion tokens, 33.84 s. Patched process restarted: 6,646 restored, identical 4,364-character output, 35.49 s. No repeated observation IDs per fact; prior F7 adds/new conflict absent in both candidate responses. No semantic grade/full suite score inferred.
+- [Upstream report draft](gemma4-26b-prefill-junction-upstream-report-draft.md) prepared, not submitted. Current upstream main still has the junction planner, but the full numerical path has not been retested there.
+
+Do not deploy this code or restart production until the other quantisation regressions, cache quarantine plan and user approval. A full Hermes integration using real memories is not part of these isolated captures.
 
 ## Investigation / fixes
 - [x] Retain benchmark baseline and conversion verification.
