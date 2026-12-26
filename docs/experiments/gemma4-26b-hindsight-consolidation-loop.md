@@ -27,12 +27,26 @@ Re-examination of the original oQ4h noisy-catalogue and noisy-catalogue-mission 
 
 Conclusion: the loop is reproduced on the original 2-bit benchmark-history cache but not on a fresh cache or an immediate warm replay of a successful cold request. It is not an inherent 2-bit failure nor a generic warm-cache fail. Investigate cache history, state reconstruction, concurrent scheduling/batch boundaries and nondeterministic runtime behavior. Keep the original benchmark cache unmodified for a controlled replay; do not treat fresh-runtime success as production reliability proof.
 
+
+## Follow-up: original persisted cache cloned into a new process
+
+The preserved original synthetic benchmark cache (183 safetensors files, approximately 38 GiB) was filesystem-cloned into a separate isolated instance without modifying the original cache. The exact same 2-bit request was replayed after a fresh model/server start. oMLX restored 6,646 of 6,653 prompt tokens from 7 persisted blocks. The request returned HTTP 200, first generated text at 6.36 s, then repeated O1/O3/O4 44/43/43 times respectively, emitted only F1, and hit the 135 s diagnostic cutoff (977 streamed chunks, 20,944 content characters, zero separate reasoning characters, no valid JSON/finish reason). The **entire 20,944-character output is an exact prefix of the original failed replay**. The cancellation was confirmed in the isolated server log. This strongly implicates persisted prefix state, not solely transient process state or quantisation. No paid judge calls or production changes.
+
+Read-only comparison of the original and successful cold/warm persisted cache found seven identical cache keys (60 tensor headers per file, identical tensor shapes/dtypes/offsets). Three of those keys differ in metadata: original blocks have 25 `PrefillReadyRotatingKVCache` layers plus 5 `KVCache` layers; the successful counterparts have 25 `RotatingKVCache` layers plus 5 `KVCache` layers. The `cache_signature` and `layer_cache_types` fields differ on those three keys; other matching files showed only creation-time metadata differences. Matching tensor headers do not prove tensor payload equality. The class difference is a concrete suspect, not yet a confirmed causal mechanism.
+
+### Next controlled steps
+- [ ] In a separate clone, substitute only the three matched good-cache files for the three suspect files; replay identical request with the same 135 s bound and record restoration count, output and JSON validity. Preserve the original and both controls. If needed isolate one block at a time.
+- [ ] Compare with an explicitly cache-disabled isolated run and verify no prefix restore. Do not disable production caching without approval.
+- [ ] Audit rotating-cache boundary save/restore, cache signature compatibility, absolute positions/offset, ring state and conversion between prefill-ready and ordinary rotating KV cache. Verify persisted/restored logits against a fresh prefix before altering cache code. Reject or safely recompute incompatible blocks rather than silently using them; do not just rewrite their metadata.
+- [ ] Add a regression fixture reproducing benchmark-history prefix capture and restore across process restart, with complete non-repeating JSON and equivalent generation. Retest oQ2h/oQ4h/oQ6h before Hermes integration.
+
 ## Investigation / fixes
 - [x] Retain benchmark baseline and conversion verification.
 - [x] Capture the failing consolidation request; confirm the repetition using a bounded streaming replay.
 - [x] Compare exact payload on oQ4h with a fresh cache.
 - [x] Repeat identical oQ2h payload cold and immediately warm; compare bytes and fact/observation IDs.
-- [ ] Replay against preserved original benchmark-history cache, then compare cache disabled and/or isolated prefix-history reproduction; consider oQ4h warm, oQ6h and stream vs non-stream if needed.
+- [x] Replay against preserved original benchmark-history cache in a fresh process: identical loop reproduced.
+- [ ] Compare cache-disabled and isolated cache-block substitution; consider oQ4h warm, oQ6h and stream vs non-stream if needed.
 - [ ] Audit F7 `adds: no` + nonempty `new` and validate downstream action mapping for semantic consistency.
 - [ ] Verify that thinking is disabled end-to-end (chat-template application, reasoning parser, any reasoning budget) and measure content tokens, reasoning tokens, TTFT and finish reason, including on cancellations.
 - [ ] Compare soft JSON object mode with strict JSON schema / reasoning-aware grammar. Inspect the dynamically generated per-batch schema: constrain array sizes where correct, require each fact ID exactly once, forbid repeat observation IDs per fact, and validate semantic uniqueness outside the grammar as needed.
