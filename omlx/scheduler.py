@@ -2347,6 +2347,23 @@ def system_prefix_end(request: Request, block_size: int) -> int:
     return n if 0 < n < limit and n % block_size else 0
 
 
+def _guard_gemma4_oqh_fp16_junction(model_name: str | None) -> bool:
+    """Downstream experimental guard for the tested Gemma 26B Trellis packs.
+
+    This is deliberately narrow: it skips the optional off-grid *junction*
+    tail optimization, not ordinary block reuse, terminal snapshots, or the
+    adaptive prefill memory guard. Existing suspect SSD blocks still need to
+    be quarantined before deployment. Remove after the underlying numerical
+    discrepancy across prefill partitions is fixed and regression-tested.
+    """
+    name = (model_name or "").rstrip("/").rsplit("/", 1)[-1].lower()
+    return name in {
+        "gemma-4-26b-a4b-it-oq2h-fp16",
+        "gemma-4-26b-a4b-it-oq4h-fp16",
+        "gemma-4-26b-a4b-it-oq6h-fp16",
+    }
+
+
 def junction_end(request: Request, branch: int, block_size: int) -> int:
     """Return where the request leaves a stored prompt it shares ``branch``
     tokens with, or 0.
@@ -8949,6 +8966,8 @@ class Scheduler:
         Hybrid models resume only at a block boundary or a stored tail, so later
         prompts that branch at the same place resume at this one.
         """
+        if _guard_gemma4_oqh_fp16_junction(self.config.model_name):
+            return
         block_size = self.config.paged_cache_block_size
         lookup = getattr(self, "_last_prefix_cache_lookup", None)
         if (
