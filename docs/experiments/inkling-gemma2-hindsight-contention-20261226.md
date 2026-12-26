@@ -1,6 +1,6 @@
 # Inkling + Gemma 26B 2-bit contention experiment (26 Dec 2026)
 
-Status: **running; no concurrency outcome yet**. This is independent of the failed 4-bit quality-release gate documented in the 0.8.9 validation note.
+Status: **blocked before consolidation; no concurrency outcome**. This is independent of the failed 4-bit quality-release gate documented in the 0.8.9 validation note.
 
 ## Preflight findings
 
@@ -16,3 +16,18 @@ Status: **running; no concurrency outcome yet**. This is independent of the fail
 3. Embedding/reranking on separate host, no decision model (like-for-like with prior scale tests), no external judge. Actual semantic criteria must be manually reviewed; execution-only capture placeholders are not a quality pass.
 
 Production services remain unchanged. The result must not be generalized to full Hermes production or 0.8.9 release readiness.
+
+## Result: native solo preflight blocked by model eviction
+
+Both models were initially resident; the 2,958-token request completed with both resident. During the 8,610-token request, the adaptive prefill guard projected 26.29 GiB current + 7.13 GiB prefill = 33.42 GiB against a 32.19 GiB target. It LRU-evicted idle Gemma; the Inkling request then completed. Gemma remained unloaded through the remaining prompts. No TTL expiry, pinning, memory guard override, provider error or crash was involved in this eviction.
+
+| Prompt tokens | Completion tokens | First delta (s) | First answer content (s) | Total (s) | Decode tok/s | Finish | Marker |
+|---:|---:|---:|---:|---:|---:|---|---|
+| 2958 | 2889 | 3.038 | 37.227 | 40.605 | 76.67 | stop | yes |
+| 8610 | 992 | 7.515 | 18.471 | 22.585 | 65.32 | stop | yes |
+| 17090 | 823 | 9.795 | 20.250 | 23.037 | 61.59 | stop | yes |
+| 5784 | 3072 | 2.174 | none | 29.787 | 110.80 | length | no |
+
+Three responses produced the requested marker. Fourth hit the generation cap with no final answer content (reasoning consumed the budget). All four requests completed at the transport level. The first-answer times above were measured from actual answer content, not provider-reported stream timing.
+
+**Gate blocked:** the runner required both models to remain resident before the actual consolidation case; it exited 1 on that check. No consolidation trace or JUnit was produced, and no contended phase started. This is direct evidence of safe-guard prefill headroom eviction with the observed settings; it does not establish simultaneous GPU scheduling performance, a universal context limit, or 2-bit consolidation accuracy. No numerical overlap slowdown can be claimed. Native kernel rebuild solved the missing queue-sharing implementation but did not eliminate memory-headroom-based eviction. Keep the release gate closed and consider a separately authorized test of supported local-LLM settings / prefill scheduling before generalizing.
