@@ -40,13 +40,39 @@ Read-only comparison of the original and successful cold/warm persisted cache fo
 - [ ] Audit rotating-cache boundary save/restore, cache signature compatibility, absolute positions/offset, ring state and conversion between prefill-ready and ordinary rotating KV cache. Verify persisted/restored logits against a fresh prefix before altering cache code. Reject or safely recompute incompatible blocks rather than silently using them; do not just rewrite their metadata.
 - [ ] Add a regression fixture reproducing benchmark-history prefix capture and restore across process restart, with complete non-repeating JSON and equivalent generation. Retest oQ2h/oQ4h/oQ6h before Hermes integration.
 
+
+## Three-block substitution, cache-disabled control, and prefill-shape regression
+
+| Isolated replay | Prompt cached | Wall time | Completion | Result |
+| --- | ---: | ---: | ---: | --- |
+| Clone of original with the three suspect blocks replaced by matching good blocks | 6,646 | 46.28 s | 1,856 tokens | Valid JSON, F1–F8 once, finish stop |
+| Original cache present but paged cache explicitly disabled | 0 | 55.34 s | 1,857 tokens | Valid JSON, F1–F8 once, finish stop |
+| Four verified good blocks only, aligned prefill | 4,096 | 50.07 s | 1,856 tokens | Valid JSON, F1–F8 once, finish stop |
+| Original sibling history with suspect blocks quarantined, preceding request replayed | 4,845 | 43.27 s | 1,849 tokens | Valid JSON, F1–F8 once, finish stop |
+| Fresh four-block seed, replay two preceding requests and exact failure request | 4,096 | 44.31 s | 1,849 tokens | Valid JSON, F1–F8 once, finish stop |
+
+The four-block aligned control generated the three subsequent persisted blocks with `PrefillReadyRotatingKVCache` too, and sampled values matched the fresh cold baseline exactly. Thus the class name/signature itself is **not sufficient to cause the defect**. Original-block versus cold-block sample comparisons show median relative L2 error for rotating/global layers respectively 0.0288/0.0447 at token 5,120, 0.0993/0.1470 at 6,144, and 0.1202/0.2155 at 6,646; first four blocks' samples exactly match. Metadata window positions and tensor shapes matched in all seven. This suggests divergent numerical cache state generated during partial prefill rather than simply incompatible serialization metadata.
+
+Original log: the first failed request restored 4,096 tokens, left a stored prompt at off-grid junction 4,895, and a subsequent adaptive memory throttle reduced the requested chunk from 1,024 to 960. It then looped and cancellation stored the three bad blocks. The natural three-request history reproduced the 4,895 junction, but the final request was not throttled and completed successfully. Forcing that junction and a 960-token maximum for the exact synthetic request in an isolated diagnostic wrapper recreated the original loop character-for-character, even with only four good initial cache blocks. The wrapper retained the normal memory guard (only decreased allowed chunk size). Continue isolating the junction × throttle / prefill shape interaction, then audit attention, position offsets, and shape-dependent Trellis numerical behaviour. Do not reject the rotating subclass indiscriminately.
+
+Runtime: oMLX 0.8.7, MLX 0.32.5, mlx-lm 0.32.3.dev8+g0d4d3d04f, mlx-vlm 0.8.1. Installed cache and scheduler sources match the downstream checkout and are unchanged versus upstream 0.8.7 base `ac72c2f`. A custom converted FP16 Trellis model is involved, so upstream-only reproduction still needs verification. Related closed upstream issues: [#934](https://github.com/jundot/omlx/issues/934) (earlier rotating-cache infinite loops) and [#5537](https://github.com/jundot/omlx/issues/5537) (different hybrid-model re-save indexing defect); neither establishes that this is the same bug. Keep an upstream issue draft until stock-model or unmodified-runtime reproduction has clarified ownership. Do not publish without explicit approval.
+
+- [x] Three-block substitution on isolated clone.
+- [x] Explicit paged-cache-disabled control.
+- [x] Fresh-process 4,096-token prefix restore and cache regeneration.
+- [x] Reconstruct original synthetic request history, recreate off-grid junction.
+- [x] Recreate loop with original junction and diagnostic 960-token cap.
+- [ ] Isolate throttle without off-grid junction; validate a narrow mitigation without relaxing safety limits.
+- [ ] Test actual underlying numerical/correctness fix and regression across 2/4/6-bit and cache restart; only then proceed to Hermes.
+
 ## Investigation / fixes
 - [x] Retain benchmark baseline and conversion verification.
 - [x] Capture the failing consolidation request; confirm the repetition using a bounded streaming replay.
 - [x] Compare exact payload on oQ4h with a fresh cache.
 - [x] Repeat identical oQ2h payload cold and immediately warm; compare bytes and fact/observation IDs.
 - [x] Replay against preserved original benchmark-history cache in a fresh process: identical loop reproduced.
-- [ ] Compare cache-disabled and isolated cache-block substitution; consider oQ4h warm, oQ6h and stream vs non-stream if needed.
+- [x] Compare cache-disabled and isolated cache-block substitution.
+- [ ] Cross-quantisation history/throttle regression; consider stream vs non-stream if needed.
 - [ ] Audit F7 `adds: no` + nonempty `new` and validate downstream action mapping for semantic consistency.
 - [ ] Verify that thinking is disabled end-to-end (chat-template application, reasoning parser, any reasoning budget) and measure content tokens, reasoning tokens, TTFT and finish reason, including on cancellations.
 - [ ] Compare soft JSON object mode with strict JSON schema / reasoning-aware grammar. Inspect the dynamically generated per-batch schema: constrain array sizes where correct, require each fact ID exactly once, forbid repeat observation IDs per fact, and validate semantic uniqueness outside the grammar as needed.
