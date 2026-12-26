@@ -3,6 +3,8 @@
 **Last reviewed:** 26 December 2026  
 **Scope:** upstream oMLX (`jundot/omlx`), with relevance to our downstream Hermes/Hindsight experiments. This is a reference/watchlist, not a claim that every upstream report has the same root cause. Statuses are as of the review date.
 
+**Latest result** · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
+
 ## Our reproduced behaviour
 
 On the M2 Ultra (64 GiB), our isolated native oMLX 0.8.9 candidate (source tree `24b1523ca39d250311593e483298c327452a725f`) loaded Inkling-2-Mini-oQ4e-mtp and Gemma-4-26B-A4B-it-oQ2h-fp16 together with approximately **26.15 GiB** of model memory accounted. The safe memory guard remained enabled; neither model was pinned; idle TTL was disabled correctly.
@@ -63,4 +65,28 @@ The latest upstream stable release is [v0.8.9](https://github.com/jundot/omlx/re
 
 v0.8.9 also contains independent long-session/batched-cache memory improvements and reranker reclaim (#6894). These are reasons to stay on the validated runtime, not proof that the unresolved memory guard or cross-model admission issues are fixed.
 
-**Priority:** first evaluate #4501 in a fresh isolated candidate, retaining the safe memory guard, with a matched baseline and measured peak/reclaim evidence; then consider #6848 if actual timeout/rejection traces warrant it. Monitor #1970 upstream and maintain the split deployment in the meantime. No upstream posts, code changes, production experiments or new benchmarks in this review.
+**Priority at that review:** first evaluate #4501 in a fresh isolated candidate, retaining the safe memory guard, with a matched baseline and measured peak/reclaim evidence; then consider #6848 if actual timeout/rejection traces warrant it. Monitor #1970 upstream and maintain the split deployment in the meantime. No upstream posts, code changes, production experiments or new benchmarks in this review.
+
+## Matched #4501 test on downstream 0.8.9 — 26 December 2026
+
+[Read the source comparison, measurements and remaining tests](prefill-reclaim-4501-089-20261226.md).
+
+**Keep the split deployment.** The safe-guard replay at the earlier 32.19 GiB sizing target evicted idle 2-bit Gemma on both builds. Baseline projected 33.55 GiB and #4501 projected 33.47 GiB. Both charged zero reclaimed bytes. The EWMA of bytes per token set both estimates. At the higher live target, both kept Gemma and peaked near 31.1 GiB sampled physical memory. The patch bounded a deliberately accumulated charge in a scheduler control. We found no corresponding benefit on the real models.
+
+The five Hindsight models stayed resident through concurrent synthetic requests on both builds. No prefill rejection, 507 or timeout occurred. Defer #6848. Its proposed 300 s wait can consume Hindsight's entire nominal LLM timeout, and it addresses a different failure path.
+
+**Next priority** is to isolate the effect of the short prefix split on the next full step under the same guard target (#4057 / #5223). Keep cross-model load admission (#1970), sustained Inkling growth (#5539) and shared Metal queue regressions (#4224) separate. No changes were deployed.
+
+### Wider regression check
+
+The default `python -m pytest` run on the patched deployed tree on the Ultra completed with 20,005 passed, 191 failed, 1,618 skipped and 102 deselected. All 191 failed test IDs also failed when run as a group on each of the unchanged and patched trees in the same offline environment. Only the failed cases were rerun on baseline. The overall suite remains red. No focused memory-guard case failed.
+
+| Failure group | Cases |
+|---|---:|
+| Qwen4 fused attention and QSA decode gather | 163 |
+| Qwen3.5 GDN prework and padded attention | 13 |
+| oQh, including Gemma mini-checkpoint and shared-KV Trellis cases | 9 |
+| Fast SDPA and GLM fused reference | 2 |
+| Disk capacity, missing MCP module and Torch startup | 4 |
+
+Keep these failures separate from the #4501 decision. In particular the Gemma checkpoint failures deserve separate compatibility review before treating this runtime as a general release candidate.
