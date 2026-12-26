@@ -40,4 +40,17 @@ Pinned source documents retain_mission as a per-bank declarative focus prepended
 3. Review retention mission separately (avoid storing trivia without losing updated durable facts). Optional concurrency and reranking variants should be tested individually only if justified.
 4. No further gate, deployment, upstream publication, or real-data access inferred from results.
 
-Results pending.
+
+
+## Actual smoke results — 26 December 2026
+
+**Gate: FAIL (manual semantic review); scale not started.** Execution-only pytest returned 0 (2 completed, 23 deselected, 497.15 s total), but the judge was deliberately bypassed. The captured observations and pinned criteria, not the execution XML, establish the quality result.
+
+| Fixture | Manual semantic result | Consolidation calls | Input / cached tokens | Visible / thinking tokens | LLM / case wall time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| default-drops-chatter | PASS: preserved Braintree → Stripe by Q4 2026; omitted coffee break, screen and thanks | 2 | 9,903 / 4,096 | 279 / 5,918 | 152.9 / 156.9 s |
+| noise-beside-a-routine | FAIL: retained broken coffee machine across all three waves; did update stand-up to 10:00 and retained room B, but duplicated the updated time | 3 | 15,642 / 13,718 | 579 / 12,282 | 302.2 / 309.0 s |
+
+All five consolidation traces completed successfully with stop finish reason, no trace errors, no decision calls, and no observed retries or memory-guard intervention. Individual requests took 53.36–102.23 s with 4,946–5,416 input tokens. Inference server reported 43.1–43.7 generated tokens/s; four requests generated approximately 4,094 thinking tokens each. Total thinking 18,200 vs 858 visible output tokens (approximately 95.5% of generated tokens). The Hindsight client initialization logged reasoning_effort=low; the recorded request metadata does not include that field, and Gemma's actual thinking remained substantial, so effective low reasoning was not proven. No definitive infinite loop observed. Local BGE embeddings and MiniLM reranker both initialized; CPU reranker logged an alignment-copy warning, not a fatal error. No paid judge.
+
+The failure is semantic rather than execution or observed resource failure. This configuration alone does not reliably discard ephemeral observations. With five serial consolidation requests already consuming about 7.6 minutes of LLM time for the two small fixtures, the scale run is deliberately gated off; no scale throughput or semantic claims can be made. Consider a separate synthetic retain-mission policy experiment and explicit model-supported thinking control as individually gated hypotheses, not as fixes already validated. No release or Hermes integration. Artifacts preserved; isolated listener stopped following confirmation of no active experiment; production listener unchanged. Watch paused.
