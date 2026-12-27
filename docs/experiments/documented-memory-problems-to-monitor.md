@@ -3,7 +3,7 @@
 **Last reviewed:** 27 December 2026  
 **Scope:** upstream oMLX (`jundot/omlx`), with relevance to our downstream Hermes/Hindsight experiments. This is a reference/watchlist, not a claim that every upstream report has the same root cause. Statuses are as of the review date.
 
-**Latest result** · [Sizing before idle eviction](inkling-prefill-sizing-before-eviction-089-20261227.md) · [Width-aware predictor trial](inkling-prefill-width-predictor-089-20261227.md) · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
+**Latest result** · [Two-tier sizing under contention](inkling-prefill-two-tier-089-20261227.md) · [Sizing before idle eviction](inkling-prefill-sizing-before-eviction-089-20261227.md) · [Width-aware predictor trial](inkling-prefill-width-predictor-089-20261227.md) · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
 
 ## Our reproduced behaviour
 
@@ -108,3 +108,9 @@ Keep production split. The next controlled experiment should test whether sizing
 [Phase 3 measurements, controls and candidate diff](inkling-prefill-sizing-before-eviction-089-20261227.md) show that the original predictor can stay in place for the 8,610-token reproduction. With a 32.190 GiB target, unchanged 0.8.9 evicted Gemma in four of four trials. Checking whether the 1,024-token tier fit before asking for idle eviction retained both models in all four. Both builds still evicted in the tighter 28 GiB controls. The five-model Hindsight comparison completed without eviction or timeout on either build.
 
 The candidate still lost Gemma on the 17,090-token follow-up after a 103-token tail. A single externally constrained step postponed eviction until another short tail. A separate harness trial allowed 512 tokens below the soft watermark when the guard could accommodate that tier. Both models survived the entire sequence once. This diagnostic has not been validated as a serving patch. Keep production split and test the two-tier policy independently under concurrent pressure. Cold-start prediction remains unresolved.
+
+## Two-tier sizing on downstream 0.8.9 — 27 December 2026
+
+[Phase 4 results, pressure controls and isolated diff](inkling-prefill-two-tier-089-20261227.md) confirm that both repeated four-prompt sequences retained Inkling and Gemma on the two-tier candidate. Baseline evicted idle Gemma on both 8,610-token targets. The candidate also retained both during the eight extra requests and two overlapping workloads. The 512-token tier was used after 103- and 231-token tails during sequential runs. Overlap exercised the first tier and still produced one pause. The five-model Hindsight control stayed below budget on both builds.
+
+The eight extra requests took 4.8% longer with Gemma resident. At the 28 GiB sizing target, 512 tokens fit the initial forecast but measured growth exceeded that forecast by 16.68 MiB. On the following step even 512 no longer fit and the candidate evicted. Keep production split. Check the cold-start underestimate independently and measure longer-term memory drift, reload cost and interactive latency under repeated contention before considering deployment.
