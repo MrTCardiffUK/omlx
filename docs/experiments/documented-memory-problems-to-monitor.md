@@ -1,9 +1,9 @@
 # Documented memory problems to monitor
 
-**Last reviewed:** 26 December 2026  
+**Last reviewed:** 27 December 2026  
 **Scope:** upstream oMLX (`jundot/omlx`), with relevance to our downstream Hermes/Hindsight experiments. This is a reference/watchlist, not a claim that every upstream report has the same root cause. Statuses are as of the review date.
 
-**Latest result** · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
+**Latest result** · [Width-aware predictor trial](inkling-prefill-width-predictor-089-20261227.md) · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
 
 ## Our reproduced behaviour
 
@@ -96,3 +96,9 @@ Keep these failures separate from the #4501 decision. In particular the Gemma ch
 [Matched measurements and controlled scheduler replay](inkling-prefill-prefix-boundaries-089-20261226.md) confirm a width effect consistent with [#4057](https://github.com/jundot/omlx/issues/4057). With 2,048 tokens restored, the original 836 + 1,212 split raised the following 2,048-token estimate from 6.63 to 7.19 GiB. Tracker growth also increased from 4.37 to 4.87 GiB. At the historical 32.19 GiB target, both shapes evicted idle Gemma. The aligned shape did so one step earlier because the previous prompt's 909-token tail set the last-rate estimate. No generic reclaim charge contributed.
 
 For any future predictor trial, include both the previous request tail and the current shared-prefix split. Verify actual restored length, cache-store completion, the guard target and both predictor terms. Check cold-start underestimation too. Keep the split deployment. No predictor patch was applied.
+
+## Width-aware predictor trial on downstream 0.8.9 — 27 December 2026
+
+[Phase 2 results, source diff and validation](inkling-prefill-width-predictor-089-20261227.md) show a partial benefit. At 33.751 GiB, the candidate retained both models in both trials while unchanged 0.8.9 evicted Gemma twice. At the original 32.190 GiB target both builds still evicted Gemma on the aligned and split inputs. The cold estimate remained 0.122 GiB against about 4.84 GiB tracked growth. All five Hindsight models stayed resident through concurrent synthetic requests on both builds.
+
+Keep production split. The next controlled experiment should test whether sizing a smaller chunk before requesting idle eviction helps at 32.190 GiB under the same safe guard. Treat cold-start pricing separately. No deployment or upstream change.
