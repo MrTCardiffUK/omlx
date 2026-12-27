@@ -3,7 +3,7 @@
 **Last reviewed:** 27 December 2026  
 **Scope:** upstream oMLX (`jundot/omlx`), with relevance to our downstream Hermes/Hindsight experiments. This is a reference/watchlist, not a claim that every upstream report has the same root cause. Statuses are as of the review date.
 
-**Latest result** · [Short prefill controls](inkling-short-prefill-controls-089-20261227.md) · [Hour-long two-model comparison](inkling-prefill-soak-089-20261227.md) · [Two-tier sizing under contention](inkling-prefill-two-tier-089-20261227.md) · [Sizing before idle eviction](inkling-prefill-sizing-before-eviction-089-20261227.md) · [Width-aware predictor trial](inkling-prefill-width-predictor-089-20261227.md) · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
+**Latest result** · [Offline prefill replay](inkling-offline-prefill-replay-089-20261227.md) · [Short prefill controls](inkling-short-prefill-controls-089-20261227.md) · [Hour-long two-model comparison](inkling-prefill-soak-089-20261227.md) · [Two-tier sizing under contention](inkling-prefill-two-tier-089-20261227.md) · [Sizing before idle eviction](inkling-prefill-sizing-before-eviction-089-20261227.md) · [Width-aware predictor trial](inkling-prefill-width-predictor-089-20261227.md) · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
 
 ## Our reproduced behaviour
 
@@ -128,3 +128,9 @@ The eight extra requests took 4.8% longer with Gemma resident. At the 28 GiB siz
 With the same 17,090-token Inkling audit after overlapping traffic, a shared-prefix stop at 1,947 left 101 tokens before the block boundary. The next 2,048-token estimate rose from 7.524 to 20.856 GiB and the candidate evicted Gemma. Both audits restored zero cached tokens. In shorter trials, the same split raised the estimate but the 512-token tier fit below the soft watermark.
 
 **Keep production split.** Replay first-use and boundary measurements offline before changing the predictor. Check both underestimates and overestimates at widths actually executed. All 134 inference calls in 20 comparisons succeeded with the safe guard enabled. Reclaim contributed zero at all three eviction consultations. No evidence here supports deploying #4501 or adding the #6848 wait.
+
+## Offline forecast replay — 27 December 2026
+
+[Phase 7 compared three forecast rules](inkling-offline-prefill-replay-089-20261227.md) using 1,277 calibration forwards and 3,005 separately scored forwards. A model-specific width table with the existing safety margin reduced mean absolute growth error from 1.252 to 1.008 GiB. It covered all measured growth in the main split. At the 24 recorded Phase 5 T eviction points, the revised full proposal fit 16 times and the existing 1,024-token tier fit the other eight. Replay cannot establish how many evictions a live run would avoid.
+
+**Keep the serving predictor unchanged.** The same rule pushed 12 previously fitting requests over target, including two 448-token foreground steps. Hindsight chat forecast error increased and reversing calibration exposed a 0.418 GiB growth underestimate on a two-token E4B tail. Next, compare the frozen forecasts with fresh synthetic traffic in observation mode. Leave admission, sizing, eviction and the safe guard under the current scheduler. No inference or deployment occurred in Phase 7.
