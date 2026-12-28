@@ -106,11 +106,12 @@ jobs:
       candidate: ${{ needs.publish.outputs.development }}
 
   promote:
-    needs: [stable, publish, mac-stable]
+    needs: [stable, development, publish, mac-stable, mac-development]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && github.repository == 'MrTCardiffUK/omlx' &&
-      needs.stable.result == 'success' && needs.publish.result == 'success' &&
-      needs.mac-stable.result == 'success' && needs.publish.outputs.stable != ''
+      needs.publish.result == 'success' &&
+      ((needs.mac-stable.result == 'success' && needs.publish.outputs.stable != '') ||
+       (needs.mac-development.result == 'success' && needs.publish.outputs.development != ''))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -121,8 +122,10 @@ jobs:
       - name: Save the previous commit and advance downstream
         env:
           GH_TOKEN: ${{ github.token }}
-          RECEIPT: ${{ needs.stable.outputs.receipt }}
-          TESTED: ${{ needs.publish.outputs.stable }}
+          STABLE: ${{ needs.stable.outputs.receipt }}
+          DEVELOPMENT: ${{ needs.development.outputs.receipt }}
+          TESTED_STABLE: ${{ needs.mac-stable.result == 'success' && needs.publish.outputs.stable || '' }}
+          TESTED_DEVELOPMENT: ${{ needs.mac-development.result == 'success' && needs.publish.outputs.development || '' }}
         run: python3 .github/downstream/release.py promote
 
   retry-capacity:

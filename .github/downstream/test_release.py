@@ -19,6 +19,9 @@ class ReleaseTests(unittest.TestCase):
         releases.append({"tag_name": "v0.9.0", "prerelease": False, "draft": True})
         self.assertEqual(release.select(releases, "stable"), "v0.8.10")
         self.assertEqual(release.select(releases, "development"), "v0.8.11.dev10")
+        self.assertEqual(release.select(releases, None), "v0.8.11.dev10")
+        releases.append({"tag_name": "v0.8.11", "prerelease": False, "draft": False})
+        self.assertEqual(release.select(releases, None), "v0.8.11")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -39,7 +42,10 @@ class ReleaseTests(unittest.TestCase):
         self.workflow = Path(".github/workflows/ci.yml")
         self.workflow.write_text("original")
         Path("scheduler").write_text("original")
-        git("add", ".github", "scheduler")
+        Path("omlx").mkdir()
+        self.version = Path("omlx/_version.py")
+        self.version.write_text('__version__ = "0.8.10.dev1"')
+        git("add", ".github", "scheduler", "omlx")
         git("commit", "-qm", "original")
         git("switch", "-qc", "downstream")
         Path("scheduler").write_text("patched")
@@ -49,6 +55,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_clean_candidate_and_repeat(self):
         self.workflow.write_text("incoming")
+        self.version.write_text('__version__ = "1.0.0"')
         Path("new").write_text("upstream")
         git("add", "new")
         git("commit", "-qam", "release")
@@ -83,17 +90,18 @@ class ReleaseTests(unittest.TestCase):
             backup = f"refs/heads/rollback/{self.base}"
             git("push", "-q", "origin", f"{self.base}:{target}")
             with self.assertRaisesRegex(ValueError, "after macOS"):
-                release.promote(receipt, self.base)
+                release.promote("stable", receipt, self.base)
             self.assertEqual(git("ls-remote", "origin", backup), "")
             self.assertEqual(git("ls-remote", "origin", target), f"{self.base}\t{target}")
-            release.promote(receipt, commit)
+            release.promote("stable", receipt, commit)
             self.assertEqual(git("ls-remote", "origin", backup), f"{self.base}\t{backup}")
             self.assertEqual(git("ls-remote", "origin", target), f"{commit}\t{target}")
 
     def test_concurrent_update_prevents_both_writes(self):
+        self.version.write_text('__version__ = "1.0.0"')
         Path("new").write_text("upstream")
         git("add", "new")
-        git("commit", "-qm", "release")
+        git("commit", "-qam", "release")
         version = git("rev-parse", "HEAD")
         with patch.object(release, "latest", return_value="v1.0.0"), patch.object(
             release, "resolve", return_value=(self.base, version)
@@ -104,9 +112,36 @@ class ReleaseTests(unittest.TestCase):
             target = "refs/heads/downstream"
             git("push", "-q", "origin", f"{version}:{target}")
             with self.assertRaises(subprocess.CalledProcessError):
-                release.promote(receipt, commit)
+                release.promote("stable", receipt, commit)
             self.assertEqual(git("ls-remote", "origin", target), f"{version}\t{target}")
             self.assertEqual(git("ls-remote", "origin", "refs/heads/rollback/*"), "")
+
+    def test_newest_development_candidate_advances_downstream(self):
+        self.version.write_text('__version__ = "0.8.10.dev2"')
+        git("commit", "-qam", "development")
+        version = git("rev-parse", "HEAD")
+        target = "refs/heads/downstream"
+        git("push", "-q", "origin", f"{self.base}:{target}")
+        with patch.object(release, "latest", return_value="v0.8.10.dev2") as latest, patch.object(
+            release, "resolve", return_value=(self.base, version)
+        ):
+            release.prepare("development")
+            receipt = Path("result").read_text().strip().removeprefix("receipt=")
+            commit = release.publish("development", receipt)
+            latest.return_value = "v0.8.10"
+            release.promote("development", receipt, commit)
+            self.assertEqual(git("ls-remote", "origin", target), f"{self.base}\t{target}")
+            latest.return_value = "v0.8.10.dev2"
+            release.promote("development", receipt, commit)
+            self.assertEqual(git("ls-remote", "origin", target), f"{commit}\t{target}")
+
+    def test_older_stable_release_cannot_replace_development(self):
+        with patch.object(release, "latest", return_value="v0.8.9"), patch.object(
+            release, "resolve", return_value=(self.base, git("rev-parse", "HEAD"))
+        ):
+            release.prepare("stable")
+        self.assertFalse(Path("result").exists())
+        self.assertIn("Skipping an older release", Path("summary").read_text())
 
     def test_conflict_has_no_candidate(self):
         Path("scheduler").write_text("incompatible")

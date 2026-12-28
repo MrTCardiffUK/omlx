@@ -26,6 +26,19 @@ def report(line):
             print(line + "\n", file=summary)
 
 
+def version_key(match):
+    rank = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3, None: 4}
+    return (*map(int, match.groups()[:3]), rank[match[4]], int(match[5] or 0))
+
+
+def source_version(commit):
+    source = git("show", f"{commit}:omlx/_version.py")
+    match = re.search(r"""^__version__\s*=\s*["']([^"']+)["']""", source, re.MULTILINE)
+    if not match or not (version := TAG.fullmatch("v" + match[1])):
+        raise ValueError("Unrecognised oMLX source version")
+    return version_key(version)
+
+
 def select(releases, channel):
     versions = {}
     for release in releases:
@@ -33,13 +46,10 @@ def select(releases, channel):
         match = TAG.fullmatch(tag)
         if release["draft"] or not match:
             continue
-        suffix = match[4]
-        development = release["prerelease"] or bool(suffix)
-        if development != (channel == "development"):
+        development = release["prerelease"] or bool(match[4])
+        if channel and development != (channel == "development"):
             continue
-        rank = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3, None: 4}
-        key = (*map(int, match.groups()[:3]), rank[suffix], int(match[5] or 0))
-        versions[key] = tag
+        versions[version_key(match)] = tag
     return versions[max(versions)] if versions else None
 
 
@@ -122,6 +132,9 @@ def prepare(channel):
     base, release = resolve(tag)
     name = branch(channel, tag, base)
     report(f"[{tag}](https://github.com/{UPSTREAM}/releases/tag/{tag}) at `{release}` against `{base}`.")
+    if version_key(TAG.fullmatch(tag)) < source_version(base):
+        report("Skipping an older release than the accepted source.")
+        return
     existing = git("ls-remote", "origin", f"refs/heads/{name}")
     if retry and (not existing or existing.split()[0] != retry):
         raise ValueError("Runner retry no longer targets the original candidate")
@@ -182,9 +195,15 @@ def publish(channel, receipt):
     return commit
 
 
-def promote(receipt, tested):
-    tag, base, release, tree = checked_merge("stable", receipt)
-    ref = "refs/heads/" + branch("stable", tag, base)
+def promote(channel, receipt, tested):
+    if receipt.split()[0] != latest(None):
+        report(f"The {channel} candidate is no longer the newest release across both channels.")
+        return
+    tag, base, release, tree = checked_merge(channel, receipt)
+    version = source_version(tree)
+    if version != version_key(TAG.fullmatch(tag)) or version <= source_version(base):
+        raise ValueError("Candidate source must match its release and advance the accepted version")
+    ref = "refs/heads/" + branch(channel, tag, base)
     if verify_candidate(ref, base, release, tree) != tested:
         raise ValueError("Candidate changed after macOS validation")
     target = "refs/heads/downstream"
@@ -208,6 +227,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["promote"]:
         if git("ls-remote", "origin", "refs/heads/main").split()[0] != os.environ["GITHUB_SHA"]:
             raise ValueError("Automation changed during validation")
-        promote(os.environ["RECEIPT"], os.environ["TESTED"])
+        for lane in CHANNELS:
+            tested = os.environ[f"TESTED_{lane.upper()}"]
+            if tested:
+                promote(lane, os.environ[lane.upper()], tested)
     else:
         sys.exit("Expected prepare stable, prepare development, publish or promote")
