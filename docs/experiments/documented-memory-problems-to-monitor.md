@@ -1,9 +1,35 @@
 # Documented memory problems to monitor
 
-**Last reviewed:** 27 December 2026  
-**Scope:** upstream oMLX (`jundot/omlx`), with relevance to our downstream Hermes/Hindsight experiments. This is a reference/watchlist, not a claim that every upstream report has the same root cause. Statuses are as of the review date.
+**Last reviewed on 28 December 2026** · [Current investigation goals](#current-investigation-goals) · [Stage 17 proposal](#stage-17-experiment-and-decision-criteria)
+
+This watchlist tracks upstream oMLX issues against the downstream 0.8.9 experiments. The current table separates GitHub status from what was reproduced, tested or deployed. Earlier reviews below retain their original dates.
 
 **Latest result** · [Stage 16 Aggressive guard](gemma-oq2h-aggressive-guard-089-20261228.md) · [Stage 15 short-sample predictor](gemma-oq2h-short-sample-predictor-089-20261228.md) · [Stage 14 prefill fairness](gemma-oq2h-prefill-fairness-089-20261228.md) · [Stage 13](#stage-13) · [Reflect budgets and memory freshness](hindsight-oq2h-provider-budget-089-20261227.md) · [Hindsight deadlines and new-fact visibility](hindsight-oq2h-visibility-089-20261227.md) · [Sustained Hindsight contention](hindsight-oq2h-sustained-089-20261227.md) · [Hindsight deadlines and retries](hindsight-oq2h-deadlines-089-20261227.md) · [Hindsight oQ2h contention and timeouts](hindsight-oq2h-contention-089-20261227.md) · [Offline prefill replay](inkling-offline-prefill-replay-089-20261227.md) · [Short prefill controls](inkling-short-prefill-controls-089-20261227.md) · [Hour-long two-model comparison](inkling-prefill-soak-089-20261227.md) · [Two-tier sizing under contention](inkling-prefill-two-tier-089-20261227.md) · [Sizing before idle eviction](inkling-prefill-sizing-before-eviction-089-20261227.md) · [Width-aware predictor trial](inkling-prefill-width-predictor-089-20261227.md) · [Inkling prefix-boundary measurements](inkling-prefill-prefix-boundaries-089-20261226.md) · [Matched #4501 replay and Hindsight concurrency measurements](prefill-reclaim-4501-089-20261226.md) · [Regression results](#wider-regression-check)
+
+## Current investigation goals
+
+**Stage 17 proposal — isolate reclaim accounting and pool refill on downstream 0.8.9.** The goal is to identify which oMLX decision causes an avoidable eviction, rejection or timeout and verify a fix against that decision. The [Stage 13 Hindsight setting](#stage-13) mitigates a separate concurrency problem. The [Stage 16 Aggressive comparison](gemma-oq2h-aggressive-guard-089-20261228.md) tested a configuration option. Neither closes an upstream bug. Production rollout is a separate decision.
+
+### Status after Stage 16
+
+| Upstream | Downstream evidence | Remaining goal |
+|---|---|---|
+| [#4057](https://github.com/jundot/omlx/issues/4057) · Short samples inflate larger steps · Open | **Reproduced Gemma eviction fixed in the isolated candidate.** At a 23 GiB guard ceiling both baseline runs unloaded three helpers. Both [Stage 15 candidate runs](gemma-oq2h-short-sample-predictor-089-20261228.md) retained all four models. [Stage 16](gemma-oq2h-aggressive-guard-089-20261228.md) reduced a live 992-token estimate from 19.85 to 3.26 GiB for about 1.42 GiB growth. | Retain this regression. The patch covers previously observed widths. The upstream Qwen ANE bank release was outside our test. The original Inkling eviction and cold underestimates remain. The patch is documented and undeployed. |
+| [#5223](https://github.com/jundot/omlx/issues/5223) · Pool refill after reclaim · Open | **Mechanism unverified.** A small step can rebuild the pool after the enforcer clears it. Our short-to-long tests did not establish that causal sequence. Zero recorded reclaim debt alone cannot rule out a positive refill. | Observe an enforcer clear, the following refill and the later sizing decision in one trace. Compare against a matched run without a clear. |
+| [#4417](https://github.com/jundot/omlx/issues/4417) / [#4501](https://github.com/jundot/omlx/pull/4501) · Accumulated reclaim charge · Both open | **Patch tested, live benefit unresolved.** The [matched comparison](prefill-reclaim-4501-089-20261226.md) used the current PR head `64950c2`. It bounded accumulated debt in a control. With zero debt at the original Inkling decision, both builds evicted Gemma. | Prioritise a case where the outstanding charge actually determines the guard decision. Measure peak coverage and residency with and without #4501. |
+| [#6817](https://github.com/jundot/omlx/issues/6817) / [#6848](https://github.com/jundot/omlx/pull/6848) · Admission waiting · Open, draft PR | **Outstanding.** The timed-out Reflect calls had already generated tokens. There was no admission rejection. | Reproduce a temporary rejection while another request holds memory. Check cancellation, queue progress and cached state. Compare the proposed 300 s wait with the 60 s Reflect attempt and 120 s caller deadline. |
+| [#1970](https://github.com/jundot/omlx/issues/1970) · Cross-model admission · Open | **Outstanding.** Four resident models and two requests to the same Gemma engine do not exercise the reported one-model capacity limit. | Test two different engines under a one-model budget. Measure queue order, wait time, HTTP 507 responses and completion of the active request. |
+| [#5539](https://github.com/jundot/omlx/issues/5539) · Sustained Inkling growth · Open | **Outstanding.** The [one-hour soak](inkling-prefill-soak-089-20261227.md) included reloads. Median idle footprint rose about 0.5 GiB on each build. | Run sustained synthetic multi-turn traffic with Inkling resident. Separate active allocations, the reusable pool, cache growth and memory released on unload. |
+| [#4224](https://github.com/jundot/omlx/issues/4224) / [#4637](https://github.com/jundot/omlx/pull/4637) · Metal command queue · Closed, PR merged | **Regression watch.** The native sharing check passed and the matched series showed no Metal failures. | Retain the native queue check when testing simultaneous engines. The single-engine Gemma stress test has narrower coverage than the reported two-engine hang. |
+
+### Stage 17 experiment and decision criteria
+
+1. Keep the same isolated native build, model weights, synthetic inputs and enabled guard on both arms. Compare unmodified downstream 0.8.9 with #4501 alone. Keep the Stage 15 predictor separate so the two changes can be attributed independently.
+2. Record the pool size before and after each enforcer clear, signed chunk growth, reclaim charged and repaid, and the static, last-sample and moving-average estimates. Link each decision to its actual step width, available budget, peak active rise, process footprint and model residency.
+3. Distinguish accumulated negative deltas charged as debt from positive refill bytes priced per token. Include a control where retaining the memory limit matters. Check for newly underestimated peaks, pressure, throttling, latency, timeouts and errors.
+4. Report a fix only for a reproduced failure that changes under the matched patch. If neither term drives a live failure, record that limit. Keep the [Inkling sizing question](gemma-oq2h-aggressive-guard-089-20261228.md#why-inkling-still-evicts-on-the-ultra) separate. At the original decision the moving average and last sample each exceeded the remaining 5.89 GiB independently.
+
+Use synthetic traffic only. Document findings and any candidate diff downstream before considering deployment or upstream submission.
 
 ## Our reproduced behaviour
 
@@ -21,6 +47,8 @@ Detailed local experiment notes:
 
 ## Open upstream issues
 
+This is the initial assessment from 26 December. See [current goals](#current-investigation-goals) for subsequent tests and outstanding work.
+
 | Issue | Status (26 Dec 2026) | Relevance to our problem | What to monitor |
 |---|---|---|---|
 | [#4417 – Adaptive prefill throttle over-predicts transients and evicts idle models](https://github.com/jundot/omlx/issues/4417) | Open | **Closest match.** Reporter observed 2–11× inflated prefill estimates and eviction of idle embedding, reranker and decision models on a 64 GB machine. Our idle Gemma eviction uses the same adaptive-prefill/LRU pathway. We have not measured actual transient peak against its prediction, so identical root cause is unproven. | Maintainer diagnosis; predictor calibration; pool-reclaim accounting; test whether fix avoids unnecessary idle-model eviction. |
@@ -37,7 +65,9 @@ Supplementary related report: [#5223](https://github.com/jundot/omlx/issues/5223
 |---|---|---|
 | [#4224 – GPU hangs on M3 Ultra with two busy LLM engines](https://github.com/jundot/omlx/issues/4224) / [#4637](https://github.com/jundot/omlx/pull/4637) | Closed | Upstream shared Metal command queue fix requires the native `quant_matmul.share_command_queue` function. We built and verified the native extension on the M2 Ultra. This is distinct from the subsequent safe-prefill headroom eviction. Monitor for regressions; do not reopen as the same memory-estimation problem without evidence. |
 
-## Future review / validation checklist
+## Original validation checklist — 26 December 2026
+
+This checklist records the initial plan. The [current goals](#current-investigation-goals) supersede it.
 
 - [ ] Recheck open/closed states, recent maintainer comments, linked PRs, merged changes and exact release tags.
 - [ ] Review official Hindsight recommendations for locally hosted LLMs and compare against our existing settings.
