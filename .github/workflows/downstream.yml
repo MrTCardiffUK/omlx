@@ -1,0 +1,68 @@
+name: Downstream releases
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/downstream.yml
+      - .github/downstream/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: downstream-releases
+  cancel-in-progress: false
+
+jobs:
+  stable: &check
+    if: github.repository == 'MrTCardiffUK/omlx' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      receipt: ${{ steps.prepare.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Check release selection and merge rules
+        run: python3 -m unittest discover -s .github/downstream
+      - name: Check upstream and prepare candidate
+        id: prepare
+        run: python3 .github/downstream/release.py prepare "$GITHUB_JOB"
+      - name: Run portable regressions
+        if: steps.prepare.outputs.receipt
+        run: |
+          python3 -m venv "$RUNNER_TEMP/checks"
+          "$RUNNER_TEMP/checks/bin/python" -m pip install pytest==8.4.2
+          cd "$RUNNER_TEMP/candidate"
+          "$RUNNER_TEMP/checks/bin/python" -m compileall -q omlx
+          "$RUNNER_TEMP/checks/bin/python" -m pytest -q --noconftest -c /dev/null \
+            tests/test_prefill_transient_tracker.py tests/test_specprefill_policy.py
+          "$RUNNER_TEMP/checks/bin/python" "$GITHUB_WORKSPACE/.github/downstream/contracts.py"
+
+  development: *check
+
+  publish:
+    needs: [stable, development]
+    if: >-
+      !cancelled() && github.repository == 'MrTCardiffUK/omlx' && github.ref == 'refs/heads/main' &&
+      ((needs.stable.result == 'success' && needs.stable.outputs.receipt != '') ||
+       (needs.development.result == 'success' && needs.development.outputs.receipt != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Reconstruct checked trees and create new fork branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ needs.stable.result == 'success' && needs.stable.outputs.receipt || '' }}
+          DEVELOPMENT: ${{ needs.development.result == 'success' && needs.development.outputs.receipt || '' }}
+        run: python3 .github/downstream/release.py publish
