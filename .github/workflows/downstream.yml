@@ -32,9 +32,17 @@ jobs:
         run: python3 -m unittest discover -s .github/downstream
       - name: Check upstream and prepare candidate
         id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/downstream/release.py prepare "$GITHUB_JOB"
+      - name: Validate the accepted branch on setup and manual checks
+        if: github.event_name != 'schedule' && github.job == 'development' && !steps.prepare.outputs.receipt
+        run: |
+          git fetch --no-tags origin refs/heads/downstream
+          git worktree add --detach "$RUNNER_TEMP/candidate" FETCH_HEAD
+          echo 'No new development candidate. Testing the accepted downstream source.' >> "$GITHUB_STEP_SUMMARY"
       - name: Run portable regressions
-        if: steps.prepare.outputs.receipt
+        if: steps.prepare.outputs.receipt || (github.event_name != 'schedule' && github.job == 'development')
         run: |
           python3 -m venv "$RUNNER_TEMP/checks"
           "$RUNNER_TEMP/checks/bin/python" -m pip install pytest==8.4.2

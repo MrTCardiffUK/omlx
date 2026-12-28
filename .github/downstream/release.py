@@ -44,11 +44,14 @@ def select(releases, channel):
 
 
 def latest(channel):
+    headers = {"Accept": "application/vnd.github+json"}
+    if "GH_TOKEN" in os.environ:
+        headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
     releases = []
     page = 1
     while True:
         url = f"https://api.github.com/repos/{UPSTREAM}/releases?per_page=100&page={page}"
-        with urlopen(Request(url, headers={"Accept": "application/vnd.github+json"}), timeout=30) as response:
+        with urlopen(Request(url, headers=headers), timeout=30) as response:
             batch = json.load(response)
         releases.extend(batch)
         if len(batch) < 100:
