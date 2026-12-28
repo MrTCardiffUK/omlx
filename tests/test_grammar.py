@@ -2042,3 +2042,40 @@ class TestListGrammarParsers:
         by_value = {p["value"]: p for p in data}
         assert by_value["qwen"]["models"] == ["Qwen3"]
         assert by_value["harmony"]["models"] == ["gpt-oss"]
+
+
+class TestGemma4StructuredGrammar:
+    @pytest.mark.parametrize("model_type", ["gemma4", "gemma4_unified"])
+    def test_auto_selects_parser(self, model_type):
+        assert _grammar_reasoning_parser(SimpleNamespace(model_type=model_type), None) == "gemma_4"
+
+    @requires_xgrammar
+    @pytest.mark.parametrize("kwargs,with_thought", [
+        ({"enable_thinking": True}, True),
+        ({"enable_thinking": False}, False),
+        ({}, True),
+        ({}, False),
+    ])
+    def test_thought_channel_and_json(self, kwargs, with_thought):
+        vocab = ["<|channel>", "thought", "\n", "Ok", "<channel|>", '{"', "name", '":"', "A", '"}', "</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab, stop_token_ids=[vocab.index("</s>")]))
+        fmt = {"type": "json_schema", "json_schema": {
+            "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]
+        }}
+        matcher = xgr.GrammarMatcher(_compile_with_structural_tag(compiler, fmt, "gemma_4", kwargs))
+        if with_thought:
+            for token in ["<|channel>", "thought", "\n", "Ok", "<channel|>"]:
+                assert matcher.accept_token(vocab.index(token)), token
+        for token in ['{"', "name", '":"', "A", '"}', "</s>"]:
+            assert matcher.accept_token(vocab.index(token)), token
+        assert matcher.is_terminated()
+
+    @requires_xgrammar
+    def test_thinking_disabled_masks_opener(self):
+        vocab = ["<|channel>", "thought", "\n", "Ok", "<channel|>", "{}", "</s>"]
+        compiler = xgr.GrammarCompiler(xgr.TokenizerInfo(vocab, stop_token_ids=[vocab.index("</s>")]))
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+        matcher = xgr.GrammarMatcher(_compile_with_structural_tag(compiler, fmt, "gemma_4", {"enable_thinking": False}))
+        mask = np.full((1, 1), -1, dtype=np.int32)
+        matcher.fill_next_token_bitmask(mask)
+        assert not (mask[0, 0] >> vocab.index("<|channel>")) & 1

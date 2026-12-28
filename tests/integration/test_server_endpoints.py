@@ -279,6 +279,7 @@ class MockDecisionEngineImpl(DecisionEngine):
     def __init__(self, model_name: str = "test-clef-model"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind = "clef"
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 
@@ -2180,6 +2181,22 @@ class TestSystemOneEndpoint:
             "billing": None,
             "tech": None,
         }
+
+    @pytest.mark.parametrize("kind,expected", [("hindsight", "test-clef-model"), ("clef", None)])
+    def test_systemone_hindsight_identity(self, client, mock_decision_engine, kind, expected):
+        mock_decision_engine._kind = kind
+        response = client.post("/v1/systemone", json=self._BODY)
+        assert response.status_code == 200
+        assert response.headers.get("x-hindsight-decision-model") == expected
+
+    def test_systemone_hindsight_context_overflow(self, client, mock_engine_pool, mock_decision_engine):
+        mock_decision_engine._kind = "hindsight"
+        mock_decision_engine.encode_error = DecisionContextLengthError("too long")
+        response = client.post("/v1/systemone", json=self._BODY)
+        assert response.status_code == 400
+        assert response.headers["x-hindsight-decision-model"] == "test-clef-model"
+        assert response.json() == {"detail": {"error_type": "max_tokens_exceeded", "msg": "too long"}}
+        assert mock_engine_pool.release_calls == ["test-clef-model"]
 
     def test_systemone_records_reused_prefix_tokens(
         self, client, mock_decision_engine, monkeypatch

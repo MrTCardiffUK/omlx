@@ -18,7 +18,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 from ..custom_kernels.oqh import fast
 from . import format as fmt
-from . import runtime, trellis
+from . import runtime, targets, trellis
 from .modules import from_tensors
 
 logger = logging.getLogger(__name__)
@@ -88,10 +88,11 @@ def require_native(config: dict) -> None:
     # ValueError: engines pass it through as a load refusal.
     if version == fmt.TRELLIS_VERSION:
         model_type = config.get("model_type")
-        if model_type not in fmt.TRELLIS_TYPES:
+        if not targets.supports(config):
             raise ValueError(
-                f"oQh format version 2 does not support model type {model_type!r}; "
-                f"this oMLX reads it for {', '.join(sorted(fmt.TRELLIS_TYPES))}"
+                f"oQh format version 2 does not support model type {model_type!r} "
+                f"with this configuration; supported model types: "
+                f"{', '.join(sorted(fmt.TRELLIS_TYPES))}"
             )
         return
     if version != fmt.FORMAT_VERSION:

@@ -4639,19 +4639,42 @@ async def create_systemone(
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
     reads_text = any(question.type == "text" for question in request.questions.values())
+    headers = None
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if engine.kind == "hindsight":
+                headers = {
+                    "X-Hindsight-Decision-Model": _serving_model_id(
+                        lease, request.model
+                    )
+                }
             if reads_text and engine.kind != "d1":
-                raise HTTPException(400, detail="Text questions require a d1 model.")
+                raise HTTPException(
+                    400, detail="Text questions require a d1 model.", headers=headers
+                )
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
                 )
             except DecisionContextLengthError as e:
+                if engine.kind == "hindsight":
+                    await lease.release()
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "detail": {
+                                "error_type": "max_tokens_exceeded",
+                                "msg": str(e),
+                            }
+                        },
+                        headers=headers,
+                    )
                 raise HTTPException(status_code=413, detail=str(e)) from e
             except DecisionRequestError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
+                raise HTTPException(
+                    status_code=400, detail=str(e), headers=headers
+                ) from e
 
             async def _decide():
                 start_time = time.perf_counter()
@@ -4683,7 +4706,8 @@ async def create_systemone(
                     raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
+            http_request, _systemone_body(request, _decide(), lease),
+            lease=lease, headers=headers,
         )
     except BaseException:
         await lease.release()
@@ -6184,6 +6208,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "qwen4"
     if reasoning_parser is None and engine.model_type == "mistral_large5":
         return "mistral_large5"
+    if reasoning_parser is None and engine.model_type in {"gemma4", "gemma4_unified"}:
+        return "gemma_4"
     return reasoning_parser
 
 
@@ -6235,7 +6261,11 @@ def _compile_with_structural_tag(
         return compile_mistral5_grammar(
             compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
-    if reasoning_parser == "minimax_m3":
+    if reasoning_parser == "gemma_4":
+        # Gemma 4 emits a channel opener before its thoughts, not JSON.
+        thinking = ct_kwargs.get("enable_thinking")
+        reasoning = "auto" if thinking is None else ("enabled" if thinking else "disabled")
+    elif reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
     else:
         reasoning = ct_kwargs.get("enable_thinking") is not False

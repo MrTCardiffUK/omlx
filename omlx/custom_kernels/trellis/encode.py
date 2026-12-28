@@ -23,7 +23,9 @@ word order ``codes.repack`` reads.
 from __future__ import annotations
 
 import functools
+import logging
 import re
+import secrets
 
 import mlx.core as mx
 import numpy as np
@@ -89,6 +91,7 @@ _LAUNCH = {
 # mlx: array sizes are int32, so one launch keeps its back-pointer words below 2^31.
 _BP_WORDS = 1 << 29
 _MAX_TILES = 16384
+_LOG = logging.getLogger(__name__)
 
 _HEADER = r"""
 #define QINF as_type<float>(0x7f800000u)
@@ -258,7 +261,6 @@ threadgroup ushort* jslot = jslt;
 for (uint i = tid; i < 256; i += TPB) xs[i] = X[(size_t)tile * 256 + i];
 BAR;
 
-uint npass_total = 0;
 int status_v = 0;
 uint o_group = 0;
 
@@ -481,7 +483,6 @@ for (uint pass = 1; pass <= 2; pass++) {
     uint cnt = 0;
     bool done = false;
     for (uint ps = 0; ps < MAXPASS && !done; ps++) {
-      npass_total++;
       const uint uT0 = as_type<uint>(T);
       const bool useh = (T < QINF) && (uT0 > u_base);
       const uint sh = useh ? hist_shift(uT0 - u_base) : 0u;
@@ -1038,7 +1039,8 @@ for (uint pass = 1; pass <= 2; pass++) {
   }
   BAR;
 }
-if (tid == 0) { status[tile] = status_v; npass[tile] = npass_total; }
+BARD;
+if (tid == 0) { status[tile] = status_v; completion[tile] = nonce[0]; }
 """
 
 _DECODE = r"""
@@ -1108,8 +1110,8 @@ def _search_kernel(code: str):
         source = source.replace(f"@{key}@", str(value))
     return mx.fast.metal_kernel(
         name=f"omlx_trellis_search_{code}_{launch['threads']}",
-        input_names=["X"],
-        output_names=["states", "fine", "status", "npass", "bp", "scr", "spl"],
+        input_names=["X", "nonce"],
+        output_names=["states", "fine", "status", "completion", "bp", "scr", "spl"],
         source=source,
         header=_HEADER,
         ensure_row_contiguous=True,
@@ -1130,8 +1132,9 @@ def search(targets: mx.array, code: str) -> tuple[mx.array, mx.array, mx.array]:
     """
     launch = _launch(code)
     threads, b = launch["threads"], targets.shape[0]
+    nonce = secrets.randbits(32)
     out = _search_kernel(code)(
-        inputs=[targets.astype(mx.float32)],
+        inputs=[targets.astype(mx.float32), mx.array([nonce], mx.uint32)],
         grid=(b * threads, 1, 1),
         threadgroup=(threads, 1, 1),
         output_shapes=[
@@ -1145,6 +1148,16 @@ def search(targets: mx.array, code: str) -> tuple[mx.array, mx.array, mx.array]:
         ],
         output_dtypes=[mx.uint32, mx.uint32, mx.int32] + [mx.uint32] * 4,
     )
+    mx.eval(*out[:4])
+    # MLX may return uninitialized output after an aborted Metal command buffer.
+    if not np.all(np.array(out[3]) == nonce):
+        if b == 1:
+            raise RuntimeError(f"Metal Trellis dispatch interrupted for one {code} tile")
+        _LOG.warning("Metal Trellis dispatch interrupted: %s %d tiles; replaying in smaller batches", code, b)
+        mid = b // 2
+        left = search(targets[:mid], code)
+        right = search(targets[mid:], code)
+        return tuple(mx.concatenate([a, c], axis=0) for a, c in zip(left, right))
     return out[0], out[1], out[2]
 
 
