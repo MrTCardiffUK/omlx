@@ -12712,7 +12712,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         elif is_glm5_next:
             layer_mask = None if bool(getattr(block, "is_linear", False)) else mask
         elif _is_gemma4_moe_stream(config):
-            layer_mask = _gemma4_moe_stream_mask(block, embedded, config)
+            layer_mask = _gemma4_moe_stream_mask(block, working[0], config)
         else:
             layer_mask = _streamed_block_mask(block, mask, calib[:1], sliding_masks)
 
