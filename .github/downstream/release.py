@@ -110,6 +110,10 @@ def merge(base, release):
 
 
 def prepare(channel):
+    retries = {lane: os.environ.get(f"RETRY_{lane.upper()}", "") for lane in CHANNELS}
+    retry = retries[channel]
+    if any(retries.values()) and not retry:
+        return
     tag = latest(channel)
     report(f"## {channel.capitalize()} release")
     if not tag:
@@ -119,15 +123,20 @@ def prepare(channel):
     name = branch(channel, tag, base)
     report(f"[{tag}](https://github.com/{UPSTREAM}/releases/tag/{tag}) at `{release}` against `{base}`.")
     existing = git("ls-remote", "origin", f"refs/heads/{name}")
+    if retry and (not existing or existing.split()[0] != retry):
+        raise ValueError("Runner retry no longer targets the original candidate")
     if existing:
         git("fetch", "--no-tags", "origin", f"refs/heads/{name}")
         if git("show", "-s", "--format=%P", "FETCH_HEAD") != f"{base} {release}":
             raise ValueError("Existing candidate has different parents. Check for a moved tag.")
         report(f"[Existing candidate](https://github.com/{FORK}/tree/{name}) remains unchanged.")
-        return
+        if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+            return
     tree = merge(base, release)
     if tree is None:
         return
+    if existing and git("rev-parse", "FETCH_HEAD^{tree}") != tree:
+        raise ValueError("Existing candidate tree differs from the merge")
     candidate = Path(os.environ["RUNNER_TEMP"]) / "candidate"
     git("worktree", "add", "--quiet", "--detach", str(candidate), base)
     git("-C", str(candidate), "read-tree", "--reset", "-u", tree)
@@ -136,23 +145,55 @@ def prepare(channel):
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"receipt={tag} {base} {release} {tree}", file=output)
 
-def publish(channel, receipt):
+
+def checked_merge(channel, receipt):
     tag, base, release, expected = receipt.split()
-    if (base, release) != resolve(tag):
+    if tag != latest(channel) or (base, release) != resolve(tag):
         raise ValueError("Downstream branch or release tag moved during the checks")
     tree = merge(base, release)
     if tree != expected:
         raise ValueError("Rebuilt tree differs from the tested tree")
+    return tag, base, release, tree
+
+
+def verify_candidate(ref, base, release, tree):
+    git("fetch", "--no-tags", "origin", ref)
+    commit = git("rev-parse", "FETCH_HEAD")
+    if git("show", "-s", "--format=%P %T", commit) != f"{base} {release} {tree}":
+        raise ValueError("Candidate parents or tree changed")
+    return commit
+
+
+def publish(channel, receipt):
+    tag, base, release, tree = checked_merge(channel, receipt)
     name = branch(channel, tag, base)
-    note = f"Merge {UPSTREAM} {tag} into downstream for manual Mac validation"
-    commit = git("-c", "user.name=github-actions[bot]",
-                 "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-                 "commit-tree", tree, "-p", base, "-p", release, "-m", note)
     ref = f"refs/heads/{name}"
-    git("-c", "credential.helper=!gh auth git-credential", "push",
-        f"--force-with-lease={ref}:", "origin", f"{commit}:{ref}")
-    report(f"**Ready for Mac validation** [{name}](https://github.com/{FORK}/tree/{name}) at `{commit}`.")
+    if git("ls-remote", "origin", ref):
+        commit = verify_candidate(ref, base, release, tree)
+    else:
+        note = f"Merge {UPSTREAM} {tag} into downstream for macOS validation"
+        commit = git("-c", "user.name=github-actions[bot]",
+                     "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                     "commit-tree", tree, "-p", base, "-p", release, "-m", note)
+        git("-c", "credential.helper=!gh auth git-credential", "push",
+            f"--force-with-lease={ref}:", "origin", f"{commit}:{ref}")
+    report(f"**Awaiting macOS CI** [{name}](https://github.com/{FORK}/tree/{name}) at `{commit}`.")
     report(f"[Review changes](https://github.com/{FORK}/compare/{base}...{commit}) before installing.")
+    return commit
+
+
+def promote(receipt, tested):
+    tag, base, release, tree = checked_merge("stable", receipt)
+    ref = "refs/heads/" + branch("stable", tag, base)
+    if verify_candidate(ref, base, release, tree) != tested:
+        raise ValueError("Candidate changed after macOS validation")
+    target = "refs/heads/downstream"
+    backup = f"refs/heads/rollback/{base}"
+    git("-c", "credential.helper=!gh auth git-credential", "push", "--atomic",
+        f"--force-with-lease={target}:{base}", f"--force-with-lease={backup}:",
+        "origin", f"{base}:{backup}", f"{tested}:{target}")
+    report(f"**Promoted {tag}** to [downstream](https://github.com/{FORK}/commit/{tested}) at `{tested}`.")
+    report(f"Previous source preserved at `rollback/{base}`. Installation remains manual.")
 
 
 if __name__ == "__main__":
@@ -161,6 +202,12 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["publish"]:
         for lane in CHANNELS:
             if os.environ[lane.upper()]:
-                publish(lane, os.environ[lane.upper()])
+                sha = publish(lane, os.environ[lane.upper()])
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                    print(f"{lane}={sha}", file=output)
+    elif sys.argv[1:] == ["promote"]:
+        if git("ls-remote", "origin", "refs/heads/main").split()[0] != os.environ["GITHUB_SHA"]:
+            raise ValueError("Automation changed during validation")
+        promote(os.environ["RECEIPT"], os.environ["TESTED"])
     else:
-        sys.exit("Expected prepare stable, prepare development or publish")
+        sys.exit("Expected prepare stable, prepare development, publish or promote")

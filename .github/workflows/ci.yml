@@ -1,41 +1,38 @@
-name: CI
+name: macOS candidate CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    - cron: "0 9 * * *"
-  workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: Python ${{ matrix.python-version }} ${{ inputs.candidate }}
     runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
-        # PRs and pushes run only the app bundle runtime; daily and manual runs cover every supported version.
-        python-version: >-
-          ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-          && fromJSON('["3.11", "3.12", "3.13"]')
-          || fromJSON('["3.11"]') }}
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - name: Verify candidate commit
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
 
       - name: Install dependencies
         run: |
@@ -54,6 +51,9 @@ jobs:
           -m "not slow and not integration"
           -n 3 --dist loadgroup --no-loadscope-reorder
           --durations=50 --junitxml=test-results.xml
+
+      - name: Check the Hindsight decision endpoint
+        run: python -m pytest -m '' tests/integration/test_server_endpoints.py -k systemone
 
       - name: Run web UI script tests
         working-directory: apps/omlx-web/tests
@@ -85,16 +85,38 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: test-results-py${{ matrix.python-version }}
+          name: test-results-${{ inputs.candidate }}-py${{ matrix.python-version }}
           path: test-results.xml
           retention-days: 14
 
   mac-app-build:
+    name: App ${{ inputs.candidate }}
     runs-on: macos-26
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - name: Verify candidate commit
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+
+      - name: Build native kernels and exercise Gemma and Metal patches
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[mcp]" "pytest<9.2" pytest-asyncio
+          export CMAKE_ARGS="-DPython_EXECUTABLE=$(python -c 'import sys; print(sys.executable)')"
+          make kernels PYTHON=python
+          python -c 'from omlx.custom_kernels.quant_matmul import _ext; assert callable(_ext.share_command_queue)'
+          python -m pytest tests/test_oqh.py -k gemma4
+          python -m pytest tests/test_oqh_watchdog_safe.py
 
       - name: Build and test the macOS app
         # The percentage-label assertions expect US formatting.

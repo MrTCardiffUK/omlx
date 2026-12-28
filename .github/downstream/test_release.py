@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import release
+import runner_retry
 from release import git
 
 
@@ -25,7 +26,8 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(tmp.name)
         env = patch.dict(os.environ, RUNNER_TEMP=tmp.name, GITHUB_OUTPUT="result",
-                         GITHUB_STEP_SUMMARY="summary")
+                         GITHUB_STEP_SUMMARY="summary", GITHUB_EVENT_NAME="schedule",
+                         RETRY_STABLE="", RETRY_DEVELOPMENT="")
         env.start()
         self.addCleanup(env.stop)
         git("init", "-q", "-b", "main")
@@ -56,7 +58,7 @@ class ReleaseTests(unittest.TestCase):
         ):
             release.prepare("stable")
             receipt = Path("result").read_text().strip().removeprefix("receipt=")
-            release.publish("stable", receipt)
+            commit = release.publish("stable", receipt)
             name = f"candidates/stable/v1.0.0-{self.base[:12]}"
             ref = f"refs/heads/{name}"
             git("fetch", "-q", "origin", ref)
@@ -68,6 +70,44 @@ class ReleaseTests(unittest.TestCase):
             release.prepare("stable")
             self.assertFalse(Path("result").exists())
 
+            os.environ.update(GITHUB_EVENT_NAME="workflow_dispatch", RETRY_STABLE=self.base)
+            with self.assertRaisesRegex(ValueError, "original candidate"):
+                release.prepare("stable")
+            os.environ["RETRY_STABLE"] = commit
+            git("worktree", "remove", "--force", "candidate")
+            release.prepare("stable")
+            self.assertEqual(Path("result").read_text(), f"receipt={receipt}\n")
+            self.assertEqual(release.publish("stable", receipt), commit)
+
+            target = "refs/heads/downstream"
+            backup = f"refs/heads/rollback/{self.base}"
+            git("push", "-q", "origin", f"{self.base}:{target}")
+            with self.assertRaisesRegex(ValueError, "after macOS"):
+                release.promote(receipt, self.base)
+            self.assertEqual(git("ls-remote", "origin", backup), "")
+            self.assertEqual(git("ls-remote", "origin", target), f"{self.base}\t{target}")
+            release.promote(receipt, commit)
+            self.assertEqual(git("ls-remote", "origin", backup), f"{self.base}\t{backup}")
+            self.assertEqual(git("ls-remote", "origin", target), f"{commit}\t{target}")
+
+    def test_concurrent_update_prevents_both_writes(self):
+        Path("new").write_text("upstream")
+        git("add", "new")
+        git("commit", "-qm", "release")
+        version = git("rev-parse", "HEAD")
+        with patch.object(release, "latest", return_value="v1.0.0"), patch.object(
+            release, "resolve", return_value=(self.base, version)
+        ):
+            release.prepare("stable")
+            receipt = Path("result").read_text().strip().removeprefix("receipt=")
+            commit = release.publish("stable", receipt)
+            target = "refs/heads/downstream"
+            git("push", "-q", "origin", f"{version}:{target}")
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.promote(receipt, commit)
+            self.assertEqual(git("ls-remote", "origin", target), f"{version}\t{target}")
+            self.assertEqual(git("ls-remote", "origin", "refs/heads/rollback/*"), "")
+
     def test_conflict_has_no_candidate(self):
         Path("scheduler").write_text("incompatible")
         git("commit", "-qam", "release")
@@ -77,7 +117,38 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(git("ls-remote", "origin"), "")
 
     def test_moved_tag_has_no_candidate(self):
-        with patch.object(release, "resolve", return_value=(self.base, "changed")):
+        with patch.object(release, "latest", return_value="v1.0.0"), patch.object(
+            release, "resolve", return_value=(self.base, "changed")
+        ):
             with self.assertRaisesRegex(ValueError, "moved"):
                 release.publish("stable", f"v1.0.0 {self.base} old tree")
         self.assertEqual(git("ls-remote", "origin"), "")
+
+
+class CapacityTests(unittest.TestCase):
+    def test_dispatch_only_for_unassigned_candidates(self):
+        stable, dev = "a" * 40, "b" * 40
+        job = dict(name=f"App {stable}", id=11, labels=["macos-26"], conclusion="cancelled",
+                   runner_id=0, steps=[])
+        failed = dict(job, name=f"App {dev}", id=12, runner_id=17, conclusion="failure",
+                      steps=[{"conclusion": "failure"}])
+        blocked = dict(job, name=f"Python 3.11 {dev}", id=13)
+        result = {"total_count": 3, "jobs": [job, blocked, failed]}
+        annotations = [
+            {"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted"}
+        ]
+        with patch.dict(os.environ, STABLE=stable, DEVELOPMENT=dev, GITHUB_RUN_ID="5",
+                        GITHUB_RUN_ATTEMPT="1"), patch.object(
+            runner_retry, "api", side_effect=[result, annotations, annotations]
+        ), patch.object(subprocess, "run") as dispatch:
+            runner_retry.retry()
+            dispatch.assert_called_once_with(
+                ["gh", "workflow", "run", "downstream.yml", "--repo", release.FORK,
+                 "--ref", "main", "-f", f"retry_stable={stable}"], check=True
+            )
+        cancelled = [
+            {"annotation_level": "notice", "message": "Due to capacity constraints, expect a delay."},
+            {"annotation_level": "failure", "message": "Cancelled by user"},
+        ]
+        with patch.object(runner_retry, "api", return_value=cancelled):
+            self.assertFalse(runner_retry.capacity_only([job], stable))

@@ -4,9 +4,17 @@ on:
   schedule:
     - cron: '23 6 * * *'
   workflow_dispatch:
+    inputs:
+      retry_stable:
+        description: Stable candidate SHA for a capacity retry
+        type: string
+      retry_development:
+        description: Development candidate SHA for a capacity retry
+        type: string
   push:
     branches: [main]
     paths:
+      - .github/workflows/ci.yml
       - .github/workflows/downstream.yml
       - .github/downstream/**
 
@@ -33,6 +41,8 @@ jobs:
       - name: Check upstream and prepare candidate
         id: prepare
         env:
+          RETRY_STABLE: ${{ inputs.retry_stable }}
+          RETRY_DEVELOPMENT: ${{ inputs.retry_development }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/downstream/release.py prepare "$GITHUB_JOB"
       - name: Validate the accepted branch on setup and manual checks
@@ -48,13 +58,16 @@ jobs:
           "$RUNNER_TEMP/checks/bin/python" -m pip install pytest==8.4.2
           cd "$RUNNER_TEMP/candidate"
           "$RUNNER_TEMP/checks/bin/python" -m compileall -q omlx
-          "$RUNNER_TEMP/checks/bin/python" -m pytest -q --noconftest -c /dev/null \
+          "$RUNNER_TEMP/checks/bin/python" -m pytest -q -p no:cacheprovider --noconftest -c /dev/null \
             tests/test_prefill_transient_tracker.py tests/test_specprefill_policy.py
           "$RUNNER_TEMP/checks/bin/python" "$GITHUB_WORKSPACE/.github/downstream/contracts.py"
 
   development: *check
 
   publish:
+    outputs:
+      stable: ${{ steps.candidates.outputs.stable }}
+      development: ${{ steps.candidates.outputs.development }}
     needs: [stable, development]
     if: >-
       !cancelled() && github.repository == 'MrTCardiffUK/omlx' && github.ref == 'refs/heads/main' &&
@@ -68,9 +81,70 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
           persist-credentials: false
-      - name: Reconstruct checked trees and create new fork branches
+      - name: Publish or verify checked candidates
+        id: candidates
         env:
           GH_TOKEN: ${{ github.token }}
           STABLE: ${{ needs.stable.result == 'success' && needs.stable.outputs.receipt || '' }}
           DEVELOPMENT: ${{ needs.development.result == 'success' && needs.development.outputs.receipt || '' }}
         run: python3 .github/downstream/release.py publish
+
+  mac-stable:
+    needs: publish
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.stable != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate: ${{ needs.publish.outputs.stable }}
+
+  mac-development:
+    needs: publish
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.development != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate: ${{ needs.publish.outputs.development }}
+
+  promote:
+    needs: [stable, publish, mac-stable]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && github.repository == 'MrTCardiffUK/omlx' &&
+      needs.stable.result == 'success' && needs.publish.result == 'success' &&
+      needs.mac-stable.result == 'success' && needs.publish.outputs.stable != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Save the previous commit and advance downstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT: ${{ needs.stable.outputs.receipt }}
+          TESTED: ${{ needs.publish.outputs.stable }}
+        run: python3 .github/downstream/release.py promote
+
+  retry-capacity:
+    needs: [publish, mac-stable, mac-development]
+    if: >-
+      always() && needs.publish.result == 'success' && github.run_attempt == '1' &&
+      !inputs.retry_stable && !inputs.retry_development &&
+      ((needs.publish.outputs.stable != '' && needs.mac-stable.result != 'success') ||
+       (needs.publish.outputs.development != '' && needs.mac-development.result != 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      actions: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Request one new run only for unassigned hosted Macs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ needs.mac-stable.result != 'success' && needs.publish.outputs.stable || '' }}
+          DEVELOPMENT: ${{ needs.mac-development.result != 'success' && needs.publish.outputs.development || '' }}
+        run: python3 .github/downstream/runner_retry.py

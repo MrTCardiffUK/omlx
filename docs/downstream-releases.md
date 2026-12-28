@@ -10,21 +10,25 @@ At 06:23 UTC daily, or via **Run workflow** on main, the workflow checks the hig
 
 1. Merge the upstream tag into the current downstream commit using Git history. Retain the fork's existing workflow files in the resulting tree. See the job summary for overlapping files, possible upstream equivalents and conflicts.
 2. On a standard Linux runner, compile the Python package and run portable tracker and SpecPrefill tests, Gemma shape and parser checks, and source checks for downstream features. A source check can flag a harmless refactor. It cannot verify GPU behavior.
-3. On a separate runner, reconstruct each passing tree and verify both input SHAs. Publish only to a new `candidates/stable/<tag>-<base>` or `candidates/development/<tag>-<base>` branch. The suffix identifies the downstream base. **Use the full candidate commit in the job summary for installation.** A clean merge still needs human review and Mac validation.
+3. Reconstruct the passing tree on a separate runner and verify the input commits. Publish it under `candidates/stable/<tag>-<base>` or `candidates/development/<tag>-<base>`. The suffix identifies the downstream base. Existing candidates are never overwritten.
+4. Run [macOS CI](../.github/workflows/ci.yml) on the exact published commit with read-only permissions. Checks cover Python 3.11 through 3.13, Hindsight decision responses, web scripts, the API-only server, native kernels, Gemma, watchdog recovery and the Swift app.
+5. **Only a passing stable candidate advances `downstream`.** Recheck the workflow revision, latest release, base, merge tree, parents and tested SHA. One atomic push saves the previous commit as `rollback/<full-previous-sha>` and advances `downstream`. A concurrent change to the base blocks the push. Development builds stay on candidate branches. Each channel has its own test result.
 
-A conflicting or failing channel publishes nothing. Review its job summary and failing step. Reconcile changes on a separate local branch from downstream, check for superseded patches, run the Mac tests, then deliberately update downstream. Existing candidate names are never overwritten. The workflow does not open pull requests, publish releases, connect to Macs or change the accepted branch.
+## Failures and retries
 
-## Enable and monitor
+The daily scan skips existing candidates. There is no separate daily macOS build of `main`. If GitHub fails to assign a Mac, the workflow can dispatch one more run for the same candidate. Every unsuccessful job for that candidate must have no runner, no executed steps and a runner allocation failure annotation. A queue delay notice alone is insufficient. The retry checks the inputs and reruns validation. The original run can still send a failure email.
 
-Check the [Actions tab](https://github.com/MrTCardiffUK/omlx/actions) on the fork. Forks can have Actions disabled. Review the inherited workflows before enabling Actions. Allow the downstream workflow to use a standard GitHub-hosted Ubuntu runner, actions/checkout and a job-scoped contents write token. No personal token or Mac credentials are required by the workflow. Check the first run manually and verify the schedule remains enabled after extended repository inactivity. See [GitHub scheduling rules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+A conflict, failed test or exhausted retry leaves that channel unpromoted. Inspect the failed step and job summary. To recheck an existing candidate for the current release, choose **Run workflow** on `main` and leave the retry fields blank. This can promote a passing stable build. For a source conflict, reconcile overlapping changes separately and review any superseded patch before updating the base.
 
-## Build a candidate manually on Apple Silicon
+The fork uses standard GitHub-hosted runners. Only the publish and promote jobs can write repository contents. The capacity check reads job annotations and has Actions write access to dispatch a retry. These jobs use the workflow code on `main`. They do not execute candidate code. No personal token or Mac credentials are needed. Check the [schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) after extended repository inactivity.
 
-Review the diff linked from the summary, especially shared files, dependency pins and build scripts. Use full Xcode with the Metal toolchain and an arm64 Python supported by the release. Run one Mac at a time. Replace the two values below. The clone also works with `branch=downstream` and its matching full commit to rebuild the accepted source.
+## Install manually on Apple Silicon
+
+Branch promotion never installs software or restarts a service. Review the linked diff, especially shared files, dependency pins and build scripts. Use full Xcode with the Metal toolchain and an arm64 Python supported by the release. Run one Mac at a time. Set `sha` to the full commit from the promotion summary. To rebuild an older version, set `branch` to its `rollback/<full-previous-sha>` ref and `sha` to that same previous commit.
 
 ```bash
-branch='candidates/stable/REPLACE-WITH-BRANCH-SUFFIX'
-sha='REPLACE-WITH-FULL-CANDIDATE-COMMIT'
+branch=downstream
+sha='REPLACE-WITH-FULL-ACCEPTED-COMMIT'
 release="$HOME/Developer/omlx-releases/$sha"
 (
   set -eu
@@ -87,21 +91,5 @@ Once startup completes, verify `curl -fsS http://127.0.0.1:8000/health`, the adm
   fi
   cp "$release/previous.plist" "$agent"
   launchctl bootstrap "$domain" "$agent"
-)
-```
-
-## Promote only after review
-
-If the candidate should become the next accepted base, use an authenticated checkout of this fork. Confirm `origin` points to MrTCardiffUK/omlx. Fetch the candidate, verify its SHA and ancestry, then use a normal fast-forward push. A diverged branch requires a fresh integration.
-
-```bash
-(
-  set -eu
-  git fetch origin refs/heads/downstream
-  base=$(git rev-parse FETCH_HEAD)
-  git fetch origin "refs/heads/$branch"
-  test "$(git rev-parse FETCH_HEAD)" = "$sha"
-  git merge-base --is-ancestor "$base" "$sha"
-  git push origin "$sha:refs/heads/downstream"
 )
 ```
