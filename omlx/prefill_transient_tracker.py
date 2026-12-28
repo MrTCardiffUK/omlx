@@ -24,6 +24,8 @@ class _TransientHistory:
     samples: int = 0
     last_delta_bytes: int = 0
     last_n_tokens: int = 0
+    widest_tokens: int = 0
+    largest_growth_bytes: int = 0
     # Request that measured the last sample when the EWMA rejected it.
     outlier_owner: str | None = None
     observed_max_bytes: int = 0
@@ -172,6 +174,20 @@ class PrefillTransientTracker:
         history.samples += 1
         history.last_delta_bytes = transient_bytes
         history.last_n_tokens = n_tokens
+        history.widest_tokens = max(history.widest_tokens, n_tokens)
+        history.largest_growth_bytes = max(history.largest_growth_bytes, transient_bytes)
+
+    def last_rate_for(self, gathered_core: bool, n_tokens: int) -> float:
+        """Limit extrapolation of a short sample within previously seen widths."""
+        history = self._history(gathered_core)
+        last = history.last_n_tokens
+        if not last:
+            return 0.0
+        rate = history.last_delta_bytes / last
+        if last < n_tokens <= history.widest_tokens:
+            extra = (n_tokens - last) * history.ewma_per_token
+            return min(rate, (history.largest_growth_bytes + extra) / n_tokens)
+        return rate
 
     def observe_flat_overhead(
         self,

@@ -547,6 +547,17 @@ def test_predicted_transient_takes_max_and_applies_safety():
     assert got == pytest.approx(expected_per_token, rel=1e-6)
 
 
+def test_predicted_transient_limits_short_sample_within_seen_widths():
+    ns = _throttle_ctx(current=0, hard=40 * _GB)
+    tracker = ns._prefill_transient_tracker
+    mib = 1024**2
+    tracker.update(1024, 1024 * mib)
+    tracker.update(64, 256 * mib)
+
+    assert ns._predicted_chunk_transient(1024, 0) == pytest.approx(2848 * mib * 1.3)
+    assert ns._predicted_chunk_transient(2048, 0) == pytest.approx(8192 * mib * 1.3)
+
+
 def test_predicted_transient_static_uses_candidate_chunk_size():
     """Static fallback must classify the actual prefill chunk, not query=1."""
     monitor = _monitor(head_dim=256)

@@ -5607,19 +5607,15 @@ class Scheduler:
             recent_reclaim = tracker.recent_reclaim_bytes
             if ewma > 0:
                 per_token = max(per_token, ewma)
-            last_n_tokens = tracker.last_n_tokens_for(gathered_core)
-            last_delta_bytes = tracker.last_delta_bytes_for(gathered_core)
+            measured = tracker.last_rate_for(gathered_core, n_tokens)
             # Charge an EWMA outlier only while its own prefill runs. Once
             # admission rejects every full step, nothing else replaces it.
             owner = tracker.outlier_owner_for(gathered_core)
             if owner is not None:
                 request = self.requests.get(owner)
                 if request is None or request.status != RequestStatus.WAITING:
-                    last_delta_bytes = 0
-            if last_n_tokens > 0 and last_delta_bytes > 0:
-                measured = last_delta_bytes / last_n_tokens
-                if measured > 0:
-                    per_token = max(per_token, measured)
+                    measured = 0.0
+            per_token = max(per_token, measured)
         base_prediction = per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
         reallocation_prediction = (
             static_per_token * n_tokens * self._PREFILL_TRANSIENT_SAFETY
