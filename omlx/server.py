@@ -4892,7 +4892,7 @@ async def create_systemone(
             engine = await get_decision_engine(request.model, lease)
             if engine.kind == "hindsight":
                 serving_model = _serving_model_id(lease, request.model)
-                headers = {"x-hindsight-decision-model": quote(serving_model)}
+                headers = {"X-Hindsight-Decision-Model": quote(serving_model)}
             if reads_text and engine.kind != "d1":
                 raise HTTPException(
                     400, detail="Text questions require a d1 model.", headers=headers
