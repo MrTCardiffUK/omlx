@@ -35,7 +35,9 @@ def check_gemma():
     gemma = functions("omlx/oqh/gemma4_moe.py", ["padded_dims"])
     assert gemma.padded_dims(2816, 704) == (3072, 768)
     grammar = functions("omlx/server.py", ["_grammar_reasoning_parser"],
-                        INKLING2_MODEL_TYPES={"inkling2", "inkling2_loop"})
+                        INKLING2_MODEL_TYPES={"inkling2", "inkling2_loop"},
+                        MUSE_GLIMMER_MODEL_TYPES=frozenset(
+                            {"muse_glimmer", "muse_glimmer_text", "muse_spark"}))
     for model in ("gemma4", "gemma4_unified"):
         engine = SimpleNamespace(model_type=model)
         assert grammar._grammar_reasoning_parser(engine, None) == "gemma_4"
