@@ -194,15 +194,25 @@ class CapacityTests(unittest.TestCase):
         annotations = [
             {"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted"}
         ]
+        responses = {
+            "actions/runs/5/attempts/1/jobs?per_page=100": result,
+            "check-runs/11/annotations": annotations,
+            "check-runs/13/annotations": annotations,
+            "git/ref/heads/main": {"object": {"sha": "current"}},
+        }
         with patch.dict(os.environ, STABLE=stable, DEVELOPMENT=dev, GITHUB_RUN_ID="5",
-                        GITHUB_RUN_ATTEMPT="1"), patch.object(
-            runner_retry, "api", side_effect=[result, annotations, annotations]
+                        GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="current"), patch.object(
+            runner_retry, "api", side_effect=responses.__getitem__
         ), patch.object(subprocess, "run") as dispatch:
             runner_retry.retry()
             dispatch.assert_called_once_with(
                 ["gh", "workflow", "run", "downstream.yml", "--repo", release.FORK,
                  "--ref", "main", "-f", f"retry_stable={stable}"], check=True
             )
+            responses["git/ref/heads/main"]["object"]["sha"] = "newer"
+            dispatch.reset_mock()
+            runner_retry.retry()
+            dispatch.assert_not_called()
         cancelled = [
             {"annotation_level": "notice", "message": "Due to capacity constraints, expect a delay."},
             {"annotation_level": "failure", "message": "Cancelled by user"},

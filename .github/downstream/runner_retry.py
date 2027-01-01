@@ -43,6 +43,9 @@ def retry():
         if candidate and capacity_only(jobs, candidate):
             fields.extend(["-f", f"retry_{channel}={candidate}"])
     if fields:
+        if api("git/ref/heads/main")["object"]["sha"] != os.environ["GITHUB_SHA"]:
+            report("Main advanced. Leave the newer release run in the queue.")
+            return
         subprocess.run(["gh", "workflow", "run", "downstream.yml", "--repo", FORK,
                         "--ref", "main", *fields], check=True)
         report("Requested one capacity retry for " + ", ".join(fields[1::2]) + ".")
