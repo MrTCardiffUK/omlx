@@ -74,9 +74,9 @@ _LAUNCH = {
         "t2p5": dict(threads=256, buf=1024, jc=2, bal=1, trigs=32),
         "t3": dict(threads=128, buf=512, jc=1, bal=1, trigs=32),
         "t3p5": dict(threads=1024, buf=1280, jc=2, bal=0, trigs=128),
-        "t4": dict(threads=1024, buf=1280, jc=2, bal=1, trigs=128),
+        "t4": dict(threads=768, buf=1280, jc=2, bal=1, trigs=128),
         "t5": dict(threads=1024, buf=1280, jc=2, bal=1, trigs=128),
-        "t6": dict(threads=1024, buf=1280, jc=2, bal=1, trigs=128),
+        "t6": dict(threads=704, buf=1280, jc=2, bal=1, trigs=128),
     },
     17: {
         "t2": dict(threads=768, buf=1280, jc=2, bal=1, trigs=128),
@@ -1086,7 +1086,7 @@ def _constants(code: str) -> dict:
 @functools.cache
 def _launch(code: str) -> dict:
     found = re.search(r"g(\d+)", mx.device_info().get("architecture", ""))
-    gen = int(found[1]) if found else 15
+    gen = int(found[1]) if found else 14
     return _LAUNCH[17 if gen >= 17 else 15 if gen >= 15 else 14][code]
 
 
