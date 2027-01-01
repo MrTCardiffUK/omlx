@@ -78,8 +78,16 @@ def resolve(tag):
     return base, git("rev-parse", "FETCH_HEAD^{commit}")
 
 
-def branch(channel, tag, base):
-    return f"candidates/{channel}/{tag}-{base[:12]}"
+def candidate_patch(base, release):
+    return Path(__file__).with_name(f"{base[:12]}-{release[:12]}.patch")
+
+
+def branch(channel, tag, base, release):
+    name = f"candidates/{channel}/{tag}-{base[:12]}"
+    patch = candidate_patch(base, release)
+    if patch.is_file():
+        name += "-" + git("hash-object", str(patch))[:12]
+    return name
 
 
 def merge(base, release):
@@ -103,13 +111,22 @@ def merge(base, release):
     result.check_returncode()
     tree = result.stdout.strip()
     # Runner tokens cannot import workflow changes from another repository.
-    if any(f.startswith(".github/workflows/") for f in incoming):
+    patch = candidate_patch(base, release)
+    workflows = any(f.startswith(".github/workflows/") for f in incoming)
+    if workflows or patch.is_file():
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
-            for args in (["read-tree", tree], ["restore", "--staged", "--source", base, "--", ".github/workflows"]):
-                subprocess.run(["git", *args], check=True, env=env)
+            subprocess.run(["git", "read-tree", tree], check=True, env=env)
+            if patch.is_file():
+                subprocess.run(["git", "apply", "--cached", str(patch)], check=True, env=env)
+                report(f"Applied candidate correction `{patch.name}`.")
+            subprocess.run(
+                ["git", "restore", "--staged", "--source", base, "--", ".github/workflows"],
+                check=True, env=env,
+            )
             tree = subprocess.check_output(["git", "write-tree"], text=True, env=env).strip()
-        report("Retained the downstream workflow files. Review upstream CI changes separately.")
+        if workflows:
+            report("Retained the downstream workflow files. Review upstream CI changes separately.")
     remaining = set(git("diff", "--name-only", release, tree).splitlines())
     absorbed = sorted(changed - remaining)
     if absorbed:
@@ -130,7 +147,7 @@ def prepare(channel):
         report("No matching release.")
         return
     base, release = resolve(tag)
-    name = branch(channel, tag, base)
+    name = branch(channel, tag, base, release)
     report(f"[{tag}](https://github.com/{UPSTREAM}/releases/tag/{tag}) at `{release}` against `{base}`.")
     if version_key(TAG.fullmatch(tag)) < source_version(base):
         report("Skipping an older release than the accepted source.")
@@ -179,7 +196,7 @@ def verify_candidate(ref, base, release, tree):
 
 def publish(channel, receipt):
     tag, base, release, tree = checked_merge(channel, receipt)
-    name = branch(channel, tag, base)
+    name = branch(channel, tag, base, release)
     ref = f"refs/heads/{name}"
     if git("ls-remote", "origin", ref):
         commit = verify_candidate(ref, base, release, tree)
@@ -203,7 +220,7 @@ def promote(channel, receipt, tested):
     version = source_version(tree)
     if version != version_key(TAG.fullmatch(tag)) or version <= source_version(base):
         raise ValueError("Candidate source must match its release and advance the accepted version")
-    ref = "refs/heads/" + branch(channel, tag, base)
+    ref = "refs/heads/" + branch(channel, tag, base, release)
     if verify_candidate(ref, base, release, tree) != tested:
         raise ValueError("Candidate changed after macOS validation")
     target = "refs/heads/downstream"

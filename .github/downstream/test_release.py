@@ -97,6 +97,28 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(git("ls-remote", "origin", backup), f"{self.base}\t{backup}")
             self.assertEqual(git("ls-remote", "origin", target), f"{commit}\t{target}")
 
+    def test_corrected_candidate_preserves_the_failed_candidate(self):
+        Path("new").write_text("upstream\n")
+        git("add", "new")
+        git("commit", "-qm", "release")
+        version = git("rev-parse", "HEAD")
+        correction = Path.cwd() / "correction.patch"
+        with patch.object(release, "latest", return_value="v1.0.0"), patch.object(
+            release, "resolve", return_value=(self.base, version)
+        ), patch.object(release, "candidate_patch", return_value=correction):
+            release.prepare("stable")
+            receipt = Path("result").read_text().strip().removeprefix("receipt=")
+            original = release.publish("stable", receipt)
+            git("worktree", "remove", "--force", "candidate")
+            Path("result").unlink()
+            correction.write_text("--- a/new\n+++ b/new\n@@ -1 +1 @@\n-upstream\n+corrected\n")
+            release.prepare("stable")
+            receipt = Path("result").read_text().strip().removeprefix("receipt=")
+            fixed = release.publish("stable", receipt)
+            self.assertEqual(git("show", f"{fixed}:new"), "corrected")
+            ref = f"refs/heads/candidates/stable/v1.0.0-{self.base[:12]}"
+            self.assertEqual(git("ls-remote", "origin", ref), f"{original}\t{ref}")
+
     def test_concurrent_update_prevents_both_writes(self):
         self.version.write_text('__version__ = "1.0.0"')
         Path("new").write_text("upstream")
