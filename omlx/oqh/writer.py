@@ -248,12 +248,11 @@ class OqhWriter:
         else:
             raise ValueError("Gemma padded experts require a paired gate/up or a down projection")
         base = targets.expert_projection(key)[0]
-        # Experimental tuning: same ceiling as the normal oQh writer, with
-        # an explicit per-process override for low-memory hosts.
-        budget = int(os.environ.get("OMLX_GEMMA_MOE_RANGE_MIB", "128")) << 20
-        if budget <= 0 or budget > _RANGE_FLOAT32_BYTES:
-            raise ValueError("OMLX_GEMMA_MOE_RANGE_MIB must be 1..8192")
-        step = max(1, budget // (4 * k * (n + k)))
+        budget_mib = int(os.environ.get("OMLX_GEMMA_MOE_RANGE_MIB", "128"))
+        max_mib = 8192
+        if not 1 <= budget_mib <= max_mib:
+            raise ValueError(f"OMLX_GEMMA_MOE_RANGE_MIB must be 1..{max_mib}")
+        step = max(1, (budget_mib << 20) // (4 * k * (n + k)))
         for a in range(0, n_exp, step):
             b = min(n_exp, a + step)
             gram = pad_gram(collector.switch_gram(owner, a, b), k)
