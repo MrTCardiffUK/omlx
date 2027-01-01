@@ -15,6 +15,24 @@ index 52742df4..9691b445 100644
 -    gen = int(found[1]) if found else 15
 +    gen = int(found[1]) if found else 14
      return _LAUNCH[17 if gen >= 17 else 15 if gen >= 15 else 14][code]
+diff --git a/omlx/oqh/writer.py b/omlx/oqh/writer.py
+index 825abf99..4a3561a9 100644
+--- a/omlx/oqh/writer.py
++++ b/omlx/oqh/writer.py
+@@ -250,8 +250,7 @@ class OqhWriter:
+         base = targets.expert_projection(key)[0]
+-        # Experimental tuning: same ceiling as the normal oQh writer, with
+-        # an explicit per-process override for low-memory hosts.
+-        budget = int(os.environ.get("OMLX_GEMMA_MOE_RANGE_MIB", "128")) << 20
+-        if budget <= 0 or budget > _RANGE_FLOAT32_BYTES:
+-            raise ValueError("OMLX_GEMMA_MOE_RANGE_MIB must be 1..8192")
+-        step = max(1, budget // (4 * k * (n + k)))
++        budget_mib = int(os.environ.get("OMLX_GEMMA_MOE_RANGE_MIB", "128"))
++        max_mib = 8192
++        if not 1 <= budget_mib <= max_mib:
++            raise ValueError(f"OMLX_GEMMA_MOE_RANGE_MIB must be 1..{max_mib}")
++        step = max(1, (budget_mib << 20) // (4 * k * (n + k)))
+         for a in range(0, n_exp, step):
 diff --git a/tests/test_mlx_vlm_qwen4_exp_compat.py b/tests/test_mlx_vlm_qwen4_exp_compat.py
 index 1d2a78fe..68a803bd 100644
 --- a/tests/test_mlx_vlm_qwen4_exp_compat.py
@@ -23,6 +41,26 @@ index 1d2a78fe..68a803bd 100644
      expected, _ = prefill()
 +    monkeypatch.setattr(ane_prefill, "_ane_bank_memory_footprint_snapshot", lambda: (1, 8))
      ane_prefill.enable_qwen35_ane_prefill(
+diff --git a/tests/test_oqh.py b/tests/test_oqh.py
+index 2bc3b2e2..82fd0b1c 100644
+--- a/tests/test_oqh.py
++++ b/tests/test_oqh.py
+@@ -3467,2 +3467,7 @@ def test_gemma4_shared_kv_trellis_checkpoint(tmp_path, monkeypatch, level, dtype
+     source = gemma4.Model(gemma4.ModelArgs.from_dict(config))
++    # mlx-lm uses unit scale for Gemma 4 attention. With unit RMSNorm weights,
++    # random attention logits otherwise have variance proportional to head width.
++    for layer in source.language_model.model.layers:
++        attn = layer.self_attn
++        attn.q_norm.weight = attn.q_norm.weight * (attn.head_dim**-0.5)
+     source.set_dtype(mx.bfloat16)
+@@ -3525,2 +3530,3 @@ def test_gemma4_shared_kv_trellis_checkpoint(tmp_path, monkeypatch, level, dtype
+         full = model(ids)
++        ref_full = twin(ids)
+         assert prefill.dtype == getattr(mx, dtype)
+@@ -3535,2 +3541,3 @@ def test_gemma4_shared_kv_trellis_checkpoint(tmp_path, monkeypatch, level, dtype
+                 ("decode-cached-vs-full", _rel(got, full[:, i : i + 1])),
++                ("reference-cached-vs-full", _rel(ref, ref_full[:, i : i + 1])),
+             ))
 diff --git a/tests/test_splash_engine.py b/tests/test_splash_engine.py
 index 48b01e13..0b5f3904 100644
 --- a/tests/test_splash_engine.py
